@@ -4,10 +4,9 @@
       config:
         serverName: local_browser
         transport: stdio
-        command: npx
+        command: node
         args:
-          - -y
-          - local-browser-mcp@latest
+          - node_modules/local-browser-mcp/dist/cli.js
           - serve
           - --auto-launch
         failOnStartupError: false

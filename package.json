@@ -1,6 +1,6 @@
 {
   "name": "local-browser-mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Universal MCP server & DSH bundle that connects AI agents (DSH, Codex, Doubao/Trae, Antigravity, Claude, Cursor) to your real local Chrome/Edge/Brave browser via CDP — preserving real fingerprint, cookies, institutional login, Cloudflare human-in-the-loop, and direct PDF/file downloads.",
   "keywords": [
     "mcp",
