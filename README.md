@@ -5,11 +5,44 @@
 [![npm version](https://img.shields.io/npm/v/local-browser-mcp.svg)](https://www.npmjs.com/package/local-browser-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Universal MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI coding/research agents — **DeepSeek Harness (DSH), OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor** — directly to your **real local Chrome, Edge, or Brave browser** over the Chrome DevTools Protocol (CDP).
+**Zero-terminal, one-click MCP server & native DeepSeek Harness (DSH) bundle** that connects your AI agents — **DeepSeek Harness (DSH), OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor** — directly to your **real local Chrome, Edge, or Brave browser** via CDP.
 
-Unlike headless scrapers or `curl`/`web_fetch` (which get blocked with **Cloudflare 403** on RSC, Wiley, ACS, Elsevier, Springer, and paywalled portals), `local-browser-mcp` reuses your **real browser fingerprint, cookies, campus/institutional login, and persistent profile** — with built-in **human-in-the-loop CAPTCHA waiting** and **authenticated PDF / Supporting Information (SI) downloading**.
+Bypass **Cloudflare 403** on RSC, Wiley, ACS, Elsevier, and Springer by reusing your **real browser fingerprint, cookies, campus/institutional login, and persistent profile** — with built-in **human-in-the-loop CAPTCHA waiting** and **authenticated PDF / Supporting Information (SI) downloading**.
 
 ![Architecture](./docs/preview.svg)
+
+---
+
+## Easiest Setup (No Manual Config Editing!)
+
+### Option 1: DeepSeek Harness (DSH) — 1 Step
+`local-browser-mcp` is a native DSH bundle. Simply tell DSH in chat:
+> "Install plugin `local-browser-mcp`"
+
+(Or search & install `local-browser-mcp` in DSH Plugin Manager.) Done — no terminal or config editing required.
+
+### Option 2: Visual One-Click Setup Wizard (All Other Agents)
+Don't want to edit JSON/TOML files by hand?
+
+- **Windows**: Download [`一键安装配置.cmd`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
+- **macOS**: Download [`install-macos.command`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
+- **Or run one command**:
+  ```bash
+  npx -y local-browser-mcp ui
+  ```
+
+A visual setup page opens in your browser automatically:
+1. Click **"Open Dedicated Browser"** → log in once to your university library / WebVPN / publisher accounts (saved permanently).
+2. Click **"One-Click Enable All"** → automatically detects Codex, Antigravity, Trae / Trae CN (Doubao IDE), Claude, and Cursor, backs up existing configs, and enables `local-browser-mcp` with `--auto-launch`.
+
+### Option 3: One-Line Auto-Install (Let Your AI Run It)
+```bash
+npx -y local-browser-mcp install
+```
+Automatically detects installed agents, backs up existing files, and merges the MCP config safely. To remove later:
+```bash
+npx -y local-browser-mcp uninstall
+```
 
 ---
 
@@ -21,97 +54,8 @@ Unlike headless scrapers or `curl`/`web_fetch` (which get blocked with **Cloudfl
 | Campus VPN / Institutional SSO / Cookies | No login state | Persistent local profile keeps all logins & cookies |
 | Cloudflare Turnstile / CAPTCHA | Stuck forever | Auto-detects challenge + `browser_wait_for_human` resumes automatically once you click |
 | Downloading PDFs / SI files behind auth | Fails with 403 / HTML login page | `browser_download` fetches inside the real authenticated page context |
-| Multi-agent compatibility | Locked to one app | Standard MCP (`stdio` + `Streamable HTTP`) + native DSH bundle |
+| Multi-agent compatibility | Locked to one app | Visual one-click wizard + native DSH bundle + standard MCP (`stdio` & `Streamable HTTP`) |
 | Heavy browser downloads (300 MB+) | Playwright downloads its own Chromium | Zero browser binaries downloaded — uses the Chrome/Edge you already have |
-
----
-
-## Quick Start
-
-### 1. Launch your local browser with CDP enabled
-
-```bash
-npx local-browser-mcp launch
-```
-
-- Automatically detects **Chrome**, **Edge**, or **Brave** on Windows, macOS, and Linux.
-- Opens a **persistent dedicated profile** (`~/.local-browser-mcp/profiles/<channel>`) so:
-  - Your cookies, campus/institutional logins, and Cloudflare clearances are saved permanently across restarts.
-  - It works cleanly on **Chrome 136+** (which blocks `--remote-debugging-port` on the default User Data directory).
-- Check connectivity anytime:
-
-```bash
-npx local-browser-mcp doctor
-```
-
-> **Tip:** Log in once to your university library / WebVPN / publisher accounts in this browser window — every connected AI agent will immediately inherit that access.
-
----
-
-### 2. Connect your AI Agent
-
-Generate copy-paste configs for all agents anytime with:
-
-```bash
-npx local-browser-mcp setup --client all
-```
-
-#### DeepSeek Harness (DSH)
-`local-browser-mcp` ships with a built-in `cordis.patch.yml` DSH bundle manifest!
-Install directly as a bundle in DSH Plugin Manager:
-```
-local-browser-mcp
-```
-Or ask DSH to install bundle `local-browser-mcp`.
-
-#### OpenAI Codex CLI
-```bash
-codex mcp add local_browser -- npx -y local-browser-mcp serve --auto-launch
-```
-Or add to `~/.codex/config.toml`:
-```toml
-[mcp_servers.local_browser]
-command = "npx"
-args = ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-```
-
-#### Antigravity (Gemini)
-Add to `~/.gemini/antigravity/mcp_config.json`:
-```json
-{
-  "mcpServers": {
-    "local-browser": {
-      "command": "npx",
-      "args": ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-    }
-  }
-}
-```
-
-#### Doubao / Trae / Coze
-Add as a stdio MCP server in Trae / Doubao MCP settings:
-```json
-{
-  "mcpServers": {
-    "local-browser": {
-      "command": "npx",
-      "args": ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-    }
-  }
-}
-```
-Need a **Streamable HTTP** endpoint instead of stdio?
-```bash
-npx local-browser-mcp serve --http --port 3845 --auto-launch
-# Endpoint: http://127.0.0.1:3845/mcp
-```
-
-#### Claude Code / Claude Desktop / Cursor
-```bash
-# Claude Code
-claude mcp add local-browser -- npx -y local-browser-mcp serve --auto-launch
-```
-Or add the same `mcpServers` JSON block to `claude_desktop_config.json` or `.cursor/mcp.json`.
 
 ---
 
@@ -138,27 +82,38 @@ Or add the same `mcpServers` JSON block to `claude_desktop_config.json` or `.cur
 
 ---
 
-## CLI Reference
+<details>
+<summary><b>Advanced: Manual Configuration & CLI Reference</b></summary>
 
+### Print Manual Config Snippets
 ```bash
-local-browser-mcp launch [--channel chrome|edge|brave] [--port 9222] [--user-data-dir <dir>]
-local-browser-mcp doctor [--cdp-url http://127.0.0.1:9222]
-local-browser-mcp serve  [--cdp-url <url>] [--auto-launch] [--download-dir <dir>] [--http --port 3845]
-local-browser-mcp setup  [--client dsh|codex|antigravity|doubao|trae|claude-code|claude-desktop|cursor|all]
+npx local-browser-mcp setup --client all
 ```
 
-Environment variables:
-- `LOCAL_BROWSER_CDP_URL` (default `http://127.0.0.1:9222`)
-- `LOCAL_BROWSER_AUTO_LAUNCH=1`
-- `LOCAL_BROWSER_CHANNEL` (`chrome` | `edge` | `brave` | `chromium`)
-- `LOCAL_BROWSER_DOWNLOAD_DIR` (default current working directory)
-- `LOCAL_BROWSER_HTTP_PORT` (default `3845`)
+### Streamable HTTP Mode (for Doubao / Coze / Web Agents)
+```bash
+npx local-browser-mcp serve --http --port 3845 --auto-launch
+# Endpoint: http://127.0.0.1:3845/mcp
+```
+
+### Full CLI Reference
+```bash
+local-browser-mcp ui        [--port 0] [--cdp-url http://127.0.0.1:9222]
+local-browser-mcp install   [--clients codex,cursor] [--all] [--dry-run]
+local-browser-mcp uninstall [--clients codex,cursor] [--dry-run]
+local-browser-mcp launch    [--channel chrome|edge|brave] [--port 9222]
+local-browser-mcp doctor    [--cdp-url http://127.0.0.1:9222]
+local-browser-mcp serve     [--cdp-url <url>] [--auto-launch] [--download-dir <dir>] [--http --port 3845]
+local-browser-mcp setup     [--client dsh|codex|antigravity|doubao|trae|claude-code|claude-desktop|cursor|all]
+```
+
+</details>
 
 ---
 
 ## Security Note
 
-- CDP binds to `127.0.0.1` (localhost only). Never expose port `9222` or `3845` to public networks.
+- Both the visual wizard and CDP bind strictly to `127.0.0.1` (localhost only). The wizard enforces per-session CSRF tokens and Host header checks.
 - `local-browser-mcp` uses a dedicated persistent profile by default (`~/.local-browser-mcp/profiles/<channel>`) so you control exactly which accounts and institutional sessions are shared with AI agents.
 
 ---

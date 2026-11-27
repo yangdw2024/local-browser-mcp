@@ -3,6 +3,14 @@ import { discoverBrowsers, launchLocalBrowser, probeCdpEndpoint } from "./browse
 import { createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
+import {
+  CLIENT_DEFINITIONS,
+  detectManagedClients,
+  installForClient,
+  uninstallForClient,
+  type ManagedClientId,
+} from "./auto-installer.js";
+import { startGuiWizard } from "./gui-wizard.js";
 import type { ServerConfig } from "./types.js";
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -44,10 +52,24 @@ USAGE:
   local-browser-mcp [command] [options]
 
 COMMANDS:
-  serve       Start the MCP server (default command when omitted)
+  ui          Open the visual one-click Web Setup Wizard in your browser (easiest!)
+  install     Auto-detect installed AI agents and write MCP config (with automatic backups)
+  uninstall   Remove local-browser-mcp from configured AI agents
   launch      Launch your local Chrome/Edge/Brave with --remote-debugging-port enabled
-  doctor      Check detected browsers and CDP connectivity
-  setup       Print copy-paste MCP config for DSH, Codex, Antigravity, Doubao, Trae, Claude, Cursor
+  doctor      Check detected browsers, CDP connectivity, and configured AI agents
+  serve       Start the MCP server (default command when omitted)
+  setup       Print copy-paste MCP config snippets for all supported agents
+
+OPTIONS (ui):
+  --port <num>              Wizard HTTP port (default: random free port)
+  --cdp-url <url>           CDP endpoint URL (default: http://127.0.0.1:9222)
+  --no-open                 Do not automatically open the browser
+
+OPTIONS (install / uninstall):
+  --clients <a,b>           Comma-separated client IDs (codex,antigravity,trae,trae-cn,claude-desktop,claude-code,cursor)
+  --all                     Apply to all supported clients (not only detected ones)
+  --cdp-url <url>           Custom CDP URL to write into configs
+  --dry-run                 Preview changes without writing files
 
 OPTIONS (serve):
   --cdp-url <url>           CDP endpoint URL (default: http://127.0.0.1:9222)
@@ -69,18 +91,40 @@ OPTIONS (launch):
   --use-default-profile     Attempt to use the browser's default profile (close browser first)
   --url <url>               Initial URL to open
 
-OPTIONS (setup):
-  --client <target>         dsh | codex | antigravity | doubao | trae | claude-code | claude-desktop | cursor | all
-  --cdp-url <url>           Custom CDP URL to embed in generated config
-  --auto-launch             Include --auto-launch in generated config
-
 EXAMPLES:
+  local-browser-mcp ui
+  local-browser-mcp install
   local-browser-mcp launch --channel chrome
   local-browser-mcp doctor
   local-browser-mcp serve --auto-launch
-  local-browser-mcp serve --http --port 3845
-  local-browser-mcp setup --client all
 `);
+}
+
+function resolveTargetClients(
+  flags: Record<string, string | boolean>,
+  mode: "install" | "uninstall"
+): ManagedClientId[] {
+  const validIds = new Set<string>(CLIENT_DEFINITIONS.map((d) => d.id));
+  if (typeof flags.clients === "string") {
+    const requested = flags.clients
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const id of requested) {
+      if (!validIds.has(id)) {
+        throw new Error(`Unknown client id "${id}". Supported: ${[...validIds].join(", ")}`);
+      }
+    }
+    return requested as ManagedClientId[];
+  }
+  const detected = detectManagedClients();
+  if (flags.all) {
+    return detected.map((c) => c.id);
+  }
+  if (mode === "uninstall") {
+    return detected.filter((c) => c.configured).map((c) => c.id);
+  }
+  return detected.filter((c) => c.detected || c.configured).map((c) => c.id);
 }
 
 async function main(): Promise<void> {
@@ -102,10 +146,61 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "ui" || command === "wizard") {
+    const port = typeof flags.port === "string" ? Number(flags.port) : 0;
+    const cdpUrl = typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined;
+    await startGuiWizard({
+      port,
+      cdpUrl,
+      openBrowser: flags["no-open"] ? false : true,
+    });
+    return;
+  }
+
+  if (command === "install") {
+    const targets = resolveTargetClients(flags, "install");
+    if (targets.length === 0) {
+      console.log(
+        JSON.stringify(
+          {
+            results: [],
+            message:
+              "No supported AI agent installations were auto-detected. Pass --clients codex,cursor or --all, or run `local-browser-mcp ui`.",
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    const results = targets.map((id) =>
+      installForClient(id, {
+        cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
+        downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
+        autoLaunch: true,
+        dryRun: Boolean(flags["dry-run"]),
+      })
+    );
+    console.log(JSON.stringify({ results }, null, 2));
+    return;
+  }
+
+  if (command === "uninstall") {
+    const targets = resolveTargetClients(flags, "uninstall");
+    const results = targets.map((id) =>
+      uninstallForClient(id, {
+        dryRun: Boolean(flags["dry-run"]),
+      })
+    );
+    console.log(JSON.stringify({ results }, null, 2));
+    return;
+  }
+
   if (command === "doctor") {
     const cdpUrl = typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : "http://127.0.0.1:9222";
     const browsers = discoverBrowsers();
     const version = await probeCdpEndpoint(cdpUrl, 2500);
+    const clients = detectManagedClients();
     console.log(
       JSON.stringify(
         {
@@ -118,11 +213,18 @@ async function main(): Promise<void> {
             ? { browser: version.Browser, protocolVersion: version["Protocol-Version"] }
             : null,
           detectedBrowsers: browsers,
+          clients: clients.map((c) => ({
+            id: c.id,
+            name: c.name,
+            detected: c.detected,
+            configured: c.configured,
+            configPath: c.configPath,
+          })),
           nextStep: version
-            ? "Ready! Start the MCP server with `local-browser-mcp serve` or configure your AI agent with `local-browser-mcp setup`."
+            ? "Ready! Run `local-browser-mcp ui` for the visual setup wizard, or `local-browser-mcp install` to auto-configure detected agents."
             : "No running CDP browser found at " +
               cdpUrl +
-              ". Run `local-browser-mcp launch` to open Chrome/Edge with remote debugging enabled.",
+              ". Run `local-browser-mcp ui` (visual wizard) or `local-browser-mcp launch` to open Chrome/Edge with remote debugging enabled.",
         },
         null,
         2

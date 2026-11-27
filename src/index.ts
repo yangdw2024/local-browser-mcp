@@ -2,4 +2,18 @@ export { LocalBrowserManager, sanitizeFilename, extractFilenameFromDisposition, 
 export { discoverBrowsers, launchLocalBrowser, probeCdpEndpoint, getManagedProfileDir } from "./browser-launcher.js";
 export { createMcpServer, createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
 export { runStdioServer, runHttpServer } from "./transports.js";
+export {
+  CLIENT_DEFINITIONS,
+  detectManagedClients,
+  installForClient,
+  uninstallForClient,
+  mergeJsonMcpConfig,
+  removeJsonMcpConfig,
+  mergeTomlMcpConfig,
+  removeTomlMcpConfig,
+  buildServerArgs,
+} from "./auto-installer.js";
+export { startGuiWizard } from "./gui-wizard.js";
 export type * from "./types.js";
+export type * from "./auto-installer.js";
+export type * from "./gui-wizard.js";

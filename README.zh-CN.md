@@ -5,103 +5,51 @@
 [![npm version](https://img.shields.io/npm/v/local-browser-mcp.svg)](https://www.npmjs.com/package/local-browser-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**通用本地真实浏览器 MCP 插件 & DeepSeek Harness (DSH) 原生 Bundle** —— 让 **DSH、Codex、Antigravity、豆包 / Trae、Claude Code、Cursor** 等所有支持 MCP 的 AI Agent，直接通过 Chrome DevTools Protocol (CDP) 控制你本机的真实 **Chrome / Edge / Brave** 浏览器。
+**小白零终端、一键可视化挂载的本地真实浏览器 MCP 插件 & DSH 原生插件包** —— 让 **DSH、Codex、Antigravity、豆包 / Trae、Claude、Cursor** 等所有 AI Agent 直接控制你本机真实的 **Chrome / Edge / Brave** 浏览器。
 
-专为解决 `web_fetch` / 爬虫脚本访问 **RSC、Wiley、ACS、Elsevier、Springer** 等学术出版商与受 Cloudflare 保护站点时频繁 **403 拦截**、无法复用校园网/机构订阅登录态、无法直链下载文献 PDF / Supporting Information (SI) 的痛点而设计。
+彻底解决 `web_fetch` / 爬虫脚本访问 **RSC、Wiley、ACS、Elsevier、Springer** 等学术网站时频繁 **Cloudflare 403 拦截**、无法复用校园网/机构订阅登录态、无法直链下载文献 PDF / Supporting Information (SI) 的痛点。
 
 ![架构图](./docs/preview.svg)
 
 ---
 
+## 小白零终端 · 最简上手（不用手动改任何配置文件！）
+
+### 方式一：DeepSeek Harness (DSH) 用户 —— 一句话搞定
+本插件自带 DSH 原生插件包，无需开终端，直接在 DSH 对话框里对 AI 说：
+> **「帮我安装并启用插件 `local-browser-mcp`」**
+
+（或在 DSH 插件管理面板搜索安装 `local-browser-mcp`）。装完即可直接使用，首次调用会自动拉起本机浏览器。
+
+### 方式二：其他所有 AI Agent（Codex / Antigravity / 豆包 Trae / Claude / Cursor）—— 双击打开网页点一下
+- **Windows 用户**：前往 [GitHub Releases](https://github.com/yangdw2024/local-browser-mcp/releases/latest) 下载 **`一键安装配置.cmd`**，**直接双击运行**。
+- **macOS 用户**：前往 [GitHub Releases](https://github.com/yangdw2024/local-browser-mcp/releases/latest) 下载 **`install-macos.command`**，**双击运行**。
+- **（或者在终端运行一句）**：
+  ```bash
+  npx -y local-browser-mcp ui
+  ```
+
+浏览器会自动弹出中文可视化向导页，只需点两下：
+1. 点 **「打开专属浏览器（登录校园网）」** → 在打开的浏览器里登录一次你的校园网 / WebVPN / 学术出版商（登录态永久保留）。
+2. 点 **「一键全部启用已勾选」** → 自动扫描你电脑上已安装的 Codex、Antigravity、Trae / Trae CN（豆包 IDE）、Claude、Cursor，**自动备份原配置**并安全写入，重启对应 AI 软件即可生效！
+
+### 方式三：让任意 AI 代你执行一句自动安装命令
+```bash
+npx -y local-browser-mcp install
+```
+一键卸载还原：
+```bash
+npx -y local-browser-mcp uninstall
+```
+
+---
+
 ## 核心特性
 
-- **真实浏览器指纹 & 持久登录态**：复用你本机已安装的 Chrome / Edge / Brave（无需额外下载几百 MB 的 Playwright 浏览器），完整保留真实 TLS 指纹、Cookie 与校园网/机构订阅权限。
-- **Cloudflare 人机验证协同（Human-in-the-loop）**：`browser_navigate` 自动检测 Cloudflare / Turnstile 验证页；调用 `browser_wait_for_human` 会把该标签页拉到前台，你点一下滑块后 AI 自动恢复后续操作。
-- **文献 PDF / SI 鉴权直链下载**：`browser_download` 直接在真实已登录页面的浏览器上下文中执行带 Cookie 的下载并落盘到指定目录，告别 403 与重定向登录页。
-- **全平台 Agent 通用**：标准 MCP 协议，同时支持 **stdio** 与 **Streamable HTTP** 两种传输模式，并内置 **DSH 原生 Bundle (`cordis.patch.yml`)**，开箱即用。
-- **兼容 Chrome 136+**：默认使用独立持久化配置目录（`~/.local-browser-mcp/profiles/<channel>`），绕开新版 Chrome 禁止在默认 User Data 目录开启远程调试端口的限制，且登录态永久保存。
-
----
-
-## 快速开始
-
-### 第一步：启动带 CDP 调试端口的本地浏览器
-
-```bash
-npx local-browser-mcp launch
-```
-
-- 自动检测本机的 Chrome / Edge / Brave（支持 Windows / macOS / Linux）。
-- 首次打开后，在里面登录一次你的校园网 / 图书馆 WebVPN / 常用网站，后续所有 AI Agent 都会自动复用这个登录态。
-- 随时运行诊断检查连接状态：
-
-```bash
-npx local-browser-mcp doctor
-```
-
----
-
-### 第二步：接入你的 AI Agent
-
-一键打印所有 Agent 的配置片段：
-
-```bash
-npx local-browser-mcp setup --client all
-```
-
-#### 1. DeepSeek Harness (DSH)
-本包自带 `cordis.patch.yml`，本身就是一个标准的 **DSH Bundle**！
-在 DSH 插件管理面板安装，或直接让 DSH 安装包名：
-```
-local-browser-mcp
-```
-
-#### 2. OpenAI Codex CLI
-```bash
-codex mcp add local_browser -- npx -y local-browser-mcp serve --auto-launch
-```
-或手动写入 `~/.codex/config.toml`：
-```toml
-[mcp_servers.local_browser]
-command = "npx"
-args = ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-```
-
-#### 3. Antigravity
-写入 `~/.gemini/antigravity/mcp_config.json`：
-```json
-{
-  "mcpServers": {
-    "local-browser": {
-      "command": "npx",
-      "args": ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-    }
-  }
-}
-```
-
-#### 4. 豆包 / Trae / 扣子（Coze）
-在 MCP 设置中添加本地 stdio 服务：
-```json
-{
-  "mcpServers": {
-    "local-browser": {
-      "command": "npx",
-      "args": ["-y", "local-browser-mcp", "serve", "--auto-launch"]
-    }
-  }
-}
-```
-如果客户端需要 **Streamable HTTP** 地址，可运行：
-```bash
-npx local-browser-mcp serve --http --port 3845 --auto-launch
-# MCP 地址：http://127.0.0.1:3845/mcp
-```
-
-#### 5. Claude Code / Claude Desktop / Cursor
-```bash
-claude mcp add local-browser -- npx -y local-browser-mcp serve --auto-launch
-```
+- **真实浏览器指纹 & 持久登录态**：直接用你电脑已有的 Chrome / Edge / Brave（无需额外下载几百 MB 的浏览器），保留真实 TLS 指纹、Cookie 与校园网/机构订阅权限。
+- **Cloudflare 人机验证协同**：`browser_navigate` 自动识别 Cloudflare / Turnstile 验证页；调用 `browser_wait_for_human` 会把标签页置顶，你点一下滑块后 AI 自动继续执行。
+- **文献 PDF / SI 鉴权直链下载**：`browser_download` 在真实已登录页面的浏览器上下文中执行带 Cookie 的下载并保存到本机，告别 403 与登录重定向页。
+- **兼容 Chrome 136+**：默认使用独立持久化配置目录（`~/.local-browser-mcp/profiles/<channel>`），完美绕开新版 Chrome 禁止默认目录开启调试端口的限制，登录态永久保存。
 
 ---
 
@@ -128,10 +76,39 @@ claude mcp add local-browser -- npx -y local-browser-mcp serve --auto-launch
 
 ---
 
+<details>
+<summary><b>进阶：手动配置与命令行参考</b></summary>
+
+### 打印全部客户端手动配置片段
+```bash
+npx local-browser-mcp setup --client all
+```
+
+### HTTP MCP 模式（适合豆包网页端 / 扣子等需要 HTTP 地址的场景）
+```bash
+npx local-browser-mcp serve --http --port 3845 --auto-launch
+# MCP 接口地址：http://127.0.0.1:3845/mcp
+```
+
+### 全部 CLI 命令
+```bash
+local-browser-mcp ui        [--port 0] [--cdp-url http://127.0.0.1:9222]
+local-browser-mcp install   [--clients codex,cursor] [--all] [--dry-run]
+local-browser-mcp uninstall [--clients codex,cursor] [--dry-run]
+local-browser-mcp launch    [--channel chrome|edge|brave] [--port 9222]
+local-browser-mcp doctor    [--cdp-url http://127.0.0.1:9222]
+local-browser-mcp serve     [--cdp-url <url>] [--auto-launch] [--download-dir <dir>] [--http --port 3845]
+local-browser-mcp setup     [--client dsh|codex|antigravity|doubao|trae|claude-code|claude-desktop|cursor|all]
+```
+
+</details>
+
+---
+
 ## 安全说明
 
-- CDP 与 HTTP MCP 默认仅监听 `127.0.0.1`（本机回环地址），切勿暴露到公网。
-- 默认使用独立的持久化用户目录（`~/.local-browser-mcp/profiles/<channel>`），你可以自主控制把哪些账号登录态提供给 AI Agent。
+- 可视化向导与 CDP 均仅监听 `127.0.0.1`（本机回环地址），向导页内置随机 CSRF Token 与 Host 头校验。
+- 默认使用独立的持久化用户目录（`~/.local-browser-mcp/profiles/<channel>`），由你自主决定把哪些账号登录态共享给 AI。
 
 ---
 
