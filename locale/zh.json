@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "本地真实浏览器桥接 (MCP)",
+    "description": "通过 CDP 连接你本机的真实 Chrome/Edge/Brave 浏览器，完整保留真实浏览器指纹、Cookie、校园网/机构订阅登录态，支持 Cloudflare 人机验证协同与文献 PDF/SI 直链下载。",
+    "detail": "docs/DETAIL.md"
+  }
+}

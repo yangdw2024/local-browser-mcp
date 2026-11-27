@@ -1,0 +1,84 @@
+{
+  "name": "local-browser-mcp",
+  "version": "0.1.0",
+  "description": "Universal MCP server & DSH bundle that connects AI agents (DSH, Codex, Doubao/Trae, Antigravity, Claude, Cursor) to your real local Chrome/Edge/Brave browser via CDP — preserving real fingerprint, cookies, institutional login, Cloudflare human-in-the-loop, and direct PDF/file downloads.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser",
+    "chrome",
+    "edge",
+    "cdp",
+    "devtools",
+    "cloudflare",
+    "academic",
+    "pdf-download",
+    "dsh",
+    "deepseek-harness",
+    "codex",
+    "antigravity",
+    "doubao",
+    "claude-code",
+    "cursor",
+    "ai-agent"
+  ],
+  "homepage": "https://github.com/yangdw2024/local-browser-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/yangdw2024/local-browser-mcp/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yangdw2024/local-browser-mcp.git"
+  },
+  "license": "MIT",
+  "author": "yangdw2024",
+  "type": "module",
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "bin": {
+    "local-browser-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./cli": "./dist/cli.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "node --test --test-isolation=none dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "ws": "^8.18.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.7.3"
+  }
+}

@@ -1,0 +1,13 @@
+- insert:
+    - id: local-browser-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: local_browser
+        transport: stdio
+        command: npx
+        args:
+          - -y
+          - local-browser-mcp
+          - serve
+          - --auto-launch
+        failOnStartupError: false
