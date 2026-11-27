@@ -141,6 +141,116 @@ export function getManagedProfileDir(channel: string = "chrome"): string {
   return path.join(os.homedir(), ".local-browser-mcp", "profiles", channel);
 }
 
+export interface DevToolsActivePortInfo {
+  port: number;
+  wsPath: string;
+  wsUrl: string;
+  userDataDir: string;
+  browserName: string;
+  channel: BrowserDiscoveryResult["channel"];
+}
+
+export interface BrowserProfileSummary {
+  channel: BrowserDiscoveryResult["channel"];
+  browserName: string;
+  profileDirectory: string;
+  name: string;
+  email?: string;
+}
+
+export function readDevToolsActivePort(userDataDir: string): { port: number; wsPath: string; wsUrl: string } | null {
+  const filePath = path.join(userDataDir, "DevToolsActivePort");
+  if (!fileExists(filePath)) return null;
+  try {
+    const lines = fs
+      .readFileSync(filePath, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) return null;
+    const port = Number(lines[0]);
+    const wsPath = lines[1];
+    if (!Number.isInteger(port) || port <= 0 || !wsPath.startsWith("/")) return null;
+    return {
+      port,
+      wsPath,
+      wsUrl: `ws://127.0.0.1:${port}${wsPath}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function discoverDevToolsActivePort(
+  preferredChannel?: BrowserDiscoveryResult["channel"]
+): DevToolsActivePortInfo | null {
+  const browsers = discoverBrowsers();
+  const ordered = preferredChannel
+    ? [...browsers.filter((b) => b.channel === preferredChannel), ...browsers.filter((b) => b.channel !== preferredChannel)]
+    : browsers;
+
+  // Check default browser User Data directories first (Chrome 136+ chrome://inspect/#remote-debugging)
+  for (const b of ordered) {
+    const info = readDevToolsActivePort(b.defaultUserDataDir);
+    if (info) {
+      return {
+        ...info,
+        userDataDir: b.defaultUserDataDir,
+        browserName: b.name,
+        channel: b.channel,
+      };
+    }
+  }
+
+  // Also check managed profile directories
+  for (const b of ordered) {
+    const managedDir = getManagedProfileDir(b.channel);
+    const info = readDevToolsActivePort(managedDir);
+    if (info) {
+      return {
+        ...info,
+        userDataDir: managedDir,
+        browserName: b.name,
+        channel: b.channel,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function discoverBrowserProfiles(
+  preferredChannel?: BrowserDiscoveryResult["channel"]
+): BrowserProfileSummary[] {
+  const browsers = discoverBrowsers();
+  const list = preferredChannel ? browsers.filter((b) => b.channel === preferredChannel) : browsers;
+  const profiles: BrowserProfileSummary[] = [];
+
+  for (const b of list) {
+    const localStatePath = path.join(b.defaultUserDataDir, "Local State");
+    if (!fileExists(localStatePath)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(localStatePath, "utf8")) as {
+        profile?: { info_cache?: Record<string, { name?: string; user_name?: string; gaia_name?: string }> };
+      };
+      const cache = data.profile?.info_cache ?? {};
+      for (const [dir, info] of Object.entries(cache)) {
+        profiles.push({
+          channel: b.channel,
+          browserName: b.name,
+          profileDirectory: dir,
+          name: info.name || info.gaia_name || dir,
+          email: info.user_name || undefined,
+        });
+      }
+    } catch {
+      // ignore unreadable Local State
+    }
+  }
+
+  return profiles;
+}
+
 export async function probeCdpEndpoint(
   cdpUrl: string,
   timeoutMs: number = 2500
@@ -159,6 +269,47 @@ export async function probeCdpEndpoint(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface ResolvedBrowserEndpoint {
+  wsUrl: string;
+  source: "ws-url" | "devtools-active-port" | "http-cdp";
+  browserHint?: string;
+  userDataDir?: string;
+}
+
+export async function resolveBrowserEndpoint(
+  cdpUrl: string,
+  preferredChannel?: BrowserDiscoveryResult["channel"],
+  timeoutMs: number = 2000
+): Promise<ResolvedBrowserEndpoint | null> {
+  if (/^wss?:\/\//i.test(cdpUrl)) {
+    return { wsUrl: cdpUrl, source: "ws-url" };
+  }
+
+  // 1. Check Chrome 136+ chrome://inspect/#remote-debugging (DevToolsActivePort in default User Data)
+  const activePort = discoverDevToolsActivePort(preferredChannel);
+
+  // 2. Check traditional HTTP /json/version endpoint
+  const httpInfo = await probeCdpEndpoint(cdpUrl, timeoutMs);
+  if (httpInfo?.webSocketDebuggerUrl) {
+    return {
+      wsUrl: httpInfo.webSocketDebuggerUrl,
+      source: "http-cdp",
+      browserHint: httpInfo.Browser,
+    };
+  }
+
+  if (activePort) {
+    return {
+      wsUrl: activePort.wsUrl,
+      source: "devtools-active-port",
+      browserHint: activePort.browserName,
+      userDataDir: activePort.userDataDir,
+    };
+  }
+
+  return null;
 }
 
 export interface LaunchBrowserOptions {

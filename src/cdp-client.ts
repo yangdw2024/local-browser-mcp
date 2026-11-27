@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import WebSocket from "ws";
-import { launchLocalBrowser, probeCdpEndpoint } from "./browser-launcher.js";
+import { launchLocalBrowser, resolveBrowserEndpoint } from "./browser-launcher.js";
 import type {
   CdpTargetInfo,
   CdpVersionInfo,
@@ -159,11 +159,7 @@ const SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
-class CdpTabConnection {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<number, PendingRequest>();
-  private closed = false;
+class TabSession {
   public consoleBuffer: ConsoleEntry[] = [];
   public networkBuffer: NetworkEntry[] = [];
   private networkIndex = new Map<string, NetworkEntry>();
@@ -171,48 +167,16 @@ class CdpTabConnection {
 
   constructor(
     public readonly targetId: string,
-    ws: WebSocket
-  ) {
-    this.ws = ws;
-    ws.on("message", (raw) => this.handleMessage(raw.toString()));
-    ws.on("close", () => this.handleClose("CDP WebSocket closed"));
-    ws.on("error", (err) => this.handleClose(`CDP WebSocket error: ${err.message}`));
-  }
+    public readonly sessionId: string,
+    private readonly browser: CdpBrowserConnection
+  ) {}
 
-  static async connect(targetId: string, wsUrl: string, timeoutMs: number): Promise<CdpTabConnection> {
-    const ws = await new Promise<WebSocket>((resolve, reject) => {
-      const socket = new WebSocket(wsUrl);
-      const timer = setTimeout(() => {
-        socket.terminate();
-        reject(new Error(`Timed out connecting to CDP target ${targetId} (${wsUrl})`));
-      }, timeoutMs);
-
-      socket.once("open", () => {
-        clearTimeout(timer);
-        resolve(socket);
-      });
-      socket.once("error", (err) => {
-        clearTimeout(timer);
-        reject(new Error(`Failed to connect to CDP target ${targetId}: ${err.message}`));
-      });
-    });
-
-    const conn = new CdpTabConnection(targetId, ws);
-    await conn.enableDomains();
-    return conn;
-  }
-
-  private async enableDomains(): Promise<void> {
-    await Promise.allSettled([
-      this.send("Page.enable"),
-      this.send("Runtime.enable"),
-      this.send("Network.enable"),
-      this.send("DOM.enable"),
-    ]);
-  }
-
-  isOpen(): boolean {
-    return !this.closed && this.ws.readyState === WebSocket.OPEN;
+  send<T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = 30000
+  ): Promise<T> {
+    return this.browser.send<T>(method, params, this.sessionId, timeoutMs);
   }
 
   onEvent(listener: (method: string, params: Record<string, unknown>) => void): () => void {
@@ -220,82 +184,13 @@ class CdpTabConnection {
     return () => this.eventListeners.delete(listener);
   }
 
-  async send<T = Record<string, unknown>>(
-    method: string,
-    params: Record<string, unknown> = {},
-    timeoutMs: number = 30000
-  ): Promise<T> {
-    if (!this.isOpen()) {
-      throw new Error(`CDP connection for tab ${this.targetId} is closed`);
-    }
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-
-      this.pending.set(id, {
-        resolve: resolve as (v: unknown) => void,
-        reject,
-        timer,
-      });
-
-      this.ws.send(JSON.stringify({ id, method, params }), (err) => {
-        if (err) {
-          clearTimeout(timer);
-          this.pending.delete(id);
-          reject(err);
-        }
-      });
-    });
-  }
-
-  close(): void {
-    this.closed = true;
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-
-  private handleMessage(raw: string): void {
-    let msg: {
-      id?: number;
-      result?: unknown;
-      error?: { code?: number; message?: string };
-      method?: string;
-      params?: Record<string, unknown>;
-    };
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
-    }
-
-    if (typeof msg.id === "number") {
-      const entry = this.pending.get(msg.id);
-      if (!entry) return;
-      clearTimeout(entry.timer);
-      this.pending.delete(msg.id);
-      if (msg.error) {
-        entry.reject(new Error(`CDP error (${msg.error.code ?? "?"}): ${msg.error.message ?? "unknown"}`));
-      } else {
-        entry.resolve(msg.result ?? {});
-      }
-      return;
-    }
-
-    if (msg.method) {
-      const params = msg.params ?? {};
-      this.captureTelemetry(msg.method, params);
-      for (const listener of this.eventListeners) {
-        try {
-          listener(msg.method, params);
-        } catch {
-          // ignore listener errors
-        }
+  dispatchEvent(method: string, params: Record<string, unknown>): void {
+    this.captureTelemetry(method, params);
+    for (const listener of this.eventListeners) {
+      try {
+        listener(method, params);
+      } catch {
+        // ignore listener errors
       }
     }
   }
@@ -358,19 +253,198 @@ class CdpTabConnection {
       }
     }
   }
+}
+
+class CdpBrowserConnection {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<number, PendingRequest>();
+  private closed = false;
+  private sessionsBySessionId = new Map<string, TabSession>();
+  private sessionsByTargetId = new Map<string, TabSession>();
+
+  constructor(
+    public readonly wsUrl: string,
+    public readonly source: string,
+    ws: WebSocket,
+    private readonly onDisconnect: () => void
+  ) {
+    this.ws = ws;
+    ws.on("message", (raw) => this.handleMessage(raw.toString()));
+    ws.on("close", () => this.handleClose("CDP browser WebSocket closed"));
+    ws.on("error", (err) => this.handleClose(`CDP browser WebSocket error: ${err.message}`));
+  }
+
+  static async connect(
+    wsUrl: string,
+    source: string,
+    timeoutMs: number,
+    onDisconnect: () => void
+  ): Promise<CdpBrowserConnection> {
+    const ws = await new Promise<WebSocket>((resolve, reject) => {
+      const socket = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        socket.terminate();
+        reject(new Error(`Timed out connecting to browser CDP WebSocket (${wsUrl})`));
+      }, timeoutMs);
+
+      socket.once("open", () => {
+        clearTimeout(timer);
+        resolve(socket);
+      });
+      socket.once("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`Failed to connect to browser CDP WebSocket (${wsUrl}): ${err.message}`));
+      });
+    });
+
+    return new CdpBrowserConnection(wsUrl, source, ws, onDisconnect);
+  }
+
+  isOpen(): boolean {
+    return !this.closed && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  async send<T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+    timeoutMs: number = 30000
+  ): Promise<T> {
+    if (!this.isOpen()) {
+      throw new Error("CDP browser connection is closed");
+    }
+    const id = this.nextId++;
+    const payload: Record<string, unknown> = { id, method, params };
+    if (sessionId) {
+      payload.sessionId = sessionId;
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP command ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      this.ws.send(JSON.stringify(payload), (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err);
+        }
+      });
+    });
+  }
+
+  async attachToTab(targetId: string): Promise<TabSession> {
+    const existing = this.sessionsByTargetId.get(targetId);
+    if (existing) return existing;
+
+    const { sessionId } = await this.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    const session = new TabSession(targetId, sessionId, this);
+    this.sessionsBySessionId.set(sessionId, session);
+    this.sessionsByTargetId.set(targetId, session);
+
+    await Promise.allSettled([
+      session.send("Page.enable"),
+      session.send("Runtime.enable"),
+      session.send("Network.enable"),
+      session.send("DOM.enable"),
+    ]);
+
+    return session;
+  }
+
+  detachTarget(targetId: string): void {
+    const session = this.sessionsByTargetId.get(targetId);
+    if (session) {
+      this.sessionsByTargetId.delete(targetId);
+      this.sessionsBySessionId.delete(session.sessionId);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.sessionsBySessionId.clear();
+    this.sessionsByTargetId.clear();
+    try {
+      this.ws.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private handleMessage(raw: string): void {
+    let msg: {
+      id?: number;
+      sessionId?: string;
+      result?: unknown;
+      error?: { code?: number; message?: string };
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    if (typeof msg.id === "number") {
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.pending.delete(msg.id);
+      if (msg.error) {
+        entry.reject(new Error(`CDP error (${msg.error.code ?? "?"}): ${msg.error.message ?? "unknown"}`));
+      } else {
+        entry.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    if (msg.method === "Target.detachedFromTarget" && msg.params) {
+      const sid = String(msg.params.sessionId ?? "");
+      const session = this.sessionsBySessionId.get(sid);
+      if (session) {
+        this.sessionsBySessionId.delete(sid);
+        this.sessionsByTargetId.delete(session.targetId);
+      }
+      return;
+    }
+
+    if (msg.method && msg.sessionId) {
+      const session = this.sessionsBySessionId.get(msg.sessionId);
+      if (session) {
+        session.dispatchEvent(msg.method, msg.params ?? {});
+      }
+    }
+  }
 
   private handleClose(reason: string): void {
     this.closed = true;
+    this.sessionsBySessionId.clear();
+    this.sessionsByTargetId.clear();
     for (const [, req] of this.pending) {
       clearTimeout(req.timer);
       req.reject(new Error(reason));
     }
     this.pending.clear();
+    this.onDisconnect();
   }
 }
 
 export class LocalBrowserManager {
-  private connections = new Map<string, CdpTabConnection>();
+  private browserConn: CdpBrowserConnection | null = null;
+  private cachedVersion: CdpVersionInfo | null = null;
   private lastSnapshots = new Map<string, SnapshotResult>();
   private activeTabId: string | null = null;
 
@@ -380,9 +454,34 @@ export class LocalBrowserManager {
     return this.config.cdpUrl.replace(/\/+$/, "");
   }
 
-  async ensureConnected(): Promise<CdpVersionInfo> {
-    const info = await probeCdpEndpoint(this.cdpBase, 2000);
-    if (info) return info;
+  private async getBrowserConnection(): Promise<CdpBrowserConnection> {
+    if (this.browserConn && this.browserConn.isOpen()) {
+      return this.browserConn;
+    }
+
+    const resolved = await resolveBrowserEndpoint(
+      this.cdpBase,
+      this.config.browserChannel,
+      2000
+    );
+
+    if (resolved) {
+      try {
+        const conn = await CdpBrowserConnection.connect(
+          resolved.wsUrl,
+          resolved.source,
+          this.config.connectTimeoutMs,
+          () => {
+            this.browserConn = null;
+            this.cachedVersion = null;
+          }
+        );
+        this.browserConn = conn;
+        return conn;
+      } catch {
+        // Stale DevToolsActivePort or closed browser; fall through to auto-launch if enabled
+      }
+    }
 
     if (this.config.autoLaunch) {
       const portMatch = this.cdpBase.match(/:(\d+)$/);
@@ -395,51 +494,83 @@ export class LocalBrowserManager {
         profileDirectory: this.config.profileDirectory,
         waitTimeoutMs: this.config.connectTimeoutMs,
       });
-      return launched.version;
+      const conn = await CdpBrowserConnection.connect(
+        launched.version.webSocketDebuggerUrl,
+        "auto-launched",
+        this.config.connectTimeoutMs,
+        () => {
+          this.browserConn = null;
+          this.cachedVersion = null;
+        }
+      );
+      this.browserConn = conn;
+      this.cachedVersion = launched.version;
+      return conn;
     }
 
     throw new Error(
-      `Cannot reach local browser CDP endpoint at ${this.cdpBase}. ` +
-        `Start your browser with remote debugging enabled (run: npx local-browser-mcp launch) ` +
-        `or pass --auto-launch to start it automatically.`
+      `Cannot reach local browser CDP endpoint (${this.cdpBase} or DevToolsActivePort). ` +
+        `Either open chrome://inspect/#remote-debugging in your existing Chrome and enable remote debugging, ` +
+        `or run \`npx local-browser-mcp launch\`.`
     );
   }
 
+  async ensureConnected(): Promise<CdpVersionInfo> {
+    const conn = await this.getBrowserConnection();
+    if (this.cachedVersion) return this.cachedVersion;
+
+    const ver = await conn.send<{
+      protocolVersion?: string;
+      product?: string;
+      userAgent?: string;
+      jsVersion?: string;
+    }>("Browser.getVersion");
+
+    this.cachedVersion = {
+      Browser: ver.product ?? "Chromium",
+      "Protocol-Version": ver.protocolVersion ?? "1.3",
+      "User-Agent": ver.userAgent ?? "",
+      "V8-Version": ver.jsVersion,
+      webSocketDebuggerUrl: conn.wsUrl,
+    };
+    return this.cachedVersion;
+  }
+
   async listTabs(): Promise<CdpTargetInfo[]> {
-    await this.ensureConnected();
-    const res = await fetch(`${this.cdpBase}/json/list`);
-    if (!res.ok) {
-      throw new Error(`Failed to list browser tabs: HTTP ${res.status}`);
-    }
-    const all = (await res.json()) as CdpTargetInfo[];
-    return all.filter((t) => t.type === "page");
+    const conn = await this.getBrowserConnection();
+    const res = await conn.send<{
+      targetInfos?: Array<{
+        targetId: string;
+        type: string;
+        title: string;
+        url: string;
+      }>;
+    }>("Target.getTargets");
+
+    const infos = res.targetInfos ?? [];
+    return infos
+      .filter((t) => t.type === "page")
+      .map((t) => ({
+        id: t.targetId,
+        type: t.type,
+        title: t.title,
+        url: t.url,
+      }));
   }
 
   async openTab(url: string = "about:blank"): Promise<CdpTargetInfo> {
-    await this.ensureConnected();
-    const encoded = encodeURIComponent(url);
-    // Chrome 111+ requires PUT for /json/new; fallback to GET for older Chromium
-    let res = await fetch(`${this.cdpBase}/json/new?${encoded}`, { method: "PUT" });
-    if (res.status === 405) {
-      res = await fetch(`${this.cdpBase}/json/new?${encoded}`, { method: "GET" });
-    }
-    if (!res.ok) {
-      throw new Error(`Failed to open new tab: HTTP ${res.status}`);
-    }
-    const target = (await res.json()) as CdpTargetInfo;
-    this.activeTabId = target.id;
-    return target;
+    const conn = await this.getBrowserConnection();
+    const { targetId } = await conn.send<{ targetId: string }>("Target.createTarget", { url });
+    this.activeTabId = targetId;
+    return { id: targetId, type: "page", title: "", url };
   }
 
   async closeTab(tabId?: string): Promise<{ closedTabId: string }> {
     const id = await this.resolveTabId(tabId);
-    const conn = this.connections.get(id);
-    if (conn) {
-      conn.close();
-      this.connections.delete(id);
-    }
+    const conn = await this.getBrowserConnection();
+    conn.detachTarget(id);
     this.lastSnapshots.delete(id);
-    await fetch(`${this.cdpBase}/json/close/${id}`);
+    await conn.send("Target.closeTarget", { targetId: id });
     if (this.activeTabId === id) {
       this.activeTabId = null;
     }
@@ -447,8 +578,8 @@ export class LocalBrowserManager {
   }
 
   async activateTab(tabId: string): Promise<void> {
-    await this.ensureConnected();
-    await fetch(`${this.cdpBase}/json/activate/${tabId}`);
+    const conn = await this.getBrowserConnection();
+    await conn.send("Target.activateTarget", { targetId: tabId });
     this.activeTabId = tabId;
   }
 
@@ -469,27 +600,15 @@ export class LocalBrowserManager {
       const created = await this.openTab("about:blank");
       return created.id;
     }
-    // Prefer a normal http/https page over chrome:// or devtools://
     const preferred = tabs.find((t) => /^https?:\/\//i.test(t.url)) ?? tabs[0];
     this.activeTabId = preferred.id;
     return preferred.id;
   }
 
-  private async getConnection(tabId?: string): Promise<CdpTabConnection> {
+  private async getSession(tabId?: string): Promise<TabSession> {
     const id = await this.resolveTabId(tabId);
-    const existing = this.connections.get(id);
-    if (existing && existing.isOpen()) {
-      return existing;
-    }
-
-    const tabs = await this.listTabs();
-    const target = tabs.find((t) => t.id === id);
-    if (!target || !target.webSocketDebuggerUrl) {
-      throw new Error(`Tab "${id}" has no WebSocket debugger URL.`);
-    }
-    const conn = await CdpTabConnection.connect(id, target.webSocketDebuggerUrl, this.config.connectTimeoutMs);
-    this.connections.set(id, conn);
-    return conn;
+    const conn = await this.getBrowserConnection();
+    return conn.attachToTab(id);
   }
 
   async navigate(
@@ -501,7 +620,7 @@ export class LocalBrowserManager {
       const created = await this.openTab("about:blank");
       targetId = created.id;
     }
-    const conn = await this.getConnection(targetId);
+    const session = await this.getSession(targetId);
     const waitUntil = opts.waitUntil ?? "load";
     const timeoutMs = opts.timeoutMs ?? 30000;
 
@@ -513,7 +632,7 @@ export class LocalBrowserManager {
           off();
           resolve();
         }, timeoutMs);
-        const off = conn.onEvent((method) => {
+        const off = session.onEvent((method) => {
           if (method === eventName) {
             clearTimeout(timer);
             off();
@@ -523,29 +642,31 @@ export class LocalBrowserManager {
       });
     }
 
-    await conn.send("Page.navigate", { url }, timeoutMs);
+    await session.send("Page.navigate", { url }, timeoutMs);
     await waitPromise;
-    // Small settle delay for client-side redirects / title update
     await new Promise((r) => setTimeout(r, 400));
 
     const meta = await this.evalExpression<{ url: string; title: string; challenge: boolean }>(
-      conn,
+      session,
       `(() => {
         const t = (document.title || '').toLowerCase();
         const body = (document.body?.innerText || '').slice(0, 1500).toLowerCase();
         const challenge =
           t.includes('just a moment') ||
+          t.includes('请稍候') ||
           t.includes('attention required') ||
           t.includes('verify you are human') ||
           body.includes('checking your browser') ||
           body.includes('verify you are human') ||
+          body.includes('验证您是否是真人') ||
+          body.includes('正在验证') ||
           !!document.querySelector('#challenge-running, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]');
         return { url: location.href, title: document.title, challenge };
       })()`
     );
 
     return {
-      tabId: conn.targetId,
+      tabId: session.targetId,
       url: meta.url,
       title: meta.title,
       challengeDetected: meta.challenge,
@@ -553,20 +674,20 @@ export class LocalBrowserManager {
   }
 
   async snapshot(tabId?: string): Promise<SnapshotResult & { tabId: string }> {
-    const conn = await this.getConnection(tabId);
-    const result = await this.evalExpression<SnapshotResult>(conn, SNAPSHOT_SCRIPT);
-    this.lastSnapshots.set(conn.targetId, result);
-    return { ...result, tabId: conn.targetId };
+    const session = await this.getSession(tabId);
+    const result = await this.evalExpression<SnapshotResult>(session, SNAPSHOT_SCRIPT);
+    this.lastSnapshots.set(session.targetId, result);
+    return { ...result, tabId: session.targetId };
   }
 
   async extractText(
     opts: { tabId?: string; selector?: string; maxChars?: number } = {}
   ): Promise<{ tabId: string; url: string; title: string; text: string; truncated: boolean }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const maxChars = opts.maxChars ?? 30000;
     const selectorJson = JSON.stringify(opts.selector ?? null);
     const data = await this.evalExpression<{ url: string; title: string; text: string; truncated: boolean }>(
-      conn,
+      session,
       `(() => {
         const sel = ${selectorJson};
         const root = sel ? document.querySelector(sel) : document.body;
@@ -581,18 +702,18 @@ export class LocalBrowserManager {
         };
       })()`
     );
-    return { ...data, tabId: conn.targetId };
+    return { ...data, tabId: session.targetId };
   }
 
   private async resolvePoint(
-    conn: CdpTabConnection,
+    session: TabSession,
     target: { ref?: number; selector?: string; x?: number; y?: number }
   ): Promise<{ x: number; y: number }> {
     if (typeof target.x === "number" && typeof target.y === "number") {
       return { x: target.x, y: target.y };
     }
     if (typeof target.ref === "number") {
-      const snap = this.lastSnapshots.get(conn.targetId);
+      const snap = this.lastSnapshots.get(session.targetId);
       if (!snap) {
         throw new Error("No snapshot cached for this tab. Call browser_snapshot first.");
       }
@@ -608,7 +729,7 @@ export class LocalBrowserManager {
     if (target.selector) {
       const selJson = JSON.stringify(target.selector);
       const pt = await this.evalExpression<{ x: number; y: number } | null>(
-        conn,
+        session,
         `(() => {
           const el = document.querySelector(${selJson});
           if (!el) return null;
@@ -630,22 +751,22 @@ export class LocalBrowserManager {
     x: number;
     y: number;
   }> {
-    const conn = await this.getConnection(opts.tabId);
-    const pt = await this.resolvePoint(conn, opts);
+    const session = await this.getSession(opts.tabId);
+    const pt = await this.resolvePoint(session, opts);
 
-    await conn.send("Input.dispatchMouseEvent", {
+    await session.send("Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: pt.x,
       y: pt.y,
     });
-    await conn.send("Input.dispatchMouseEvent", {
+    await session.send("Input.dispatchMouseEvent", {
       type: "mousePressed",
       x: pt.x,
       y: pt.y,
       button: "left",
       clickCount: 1,
     });
-    await conn.send("Input.dispatchMouseEvent", {
+    await session.send("Input.dispatchMouseEvent", {
       type: "mouseReleased",
       x: pt.x,
       y: pt.y,
@@ -653,7 +774,7 @@ export class LocalBrowserManager {
       clickCount: 1,
     });
 
-    return { tabId: conn.targetId, x: pt.x, y: pt.y };
+    return { tabId: session.targetId, x: pt.x, y: pt.y };
   }
 
   async type(opts: {
@@ -665,14 +786,14 @@ export class LocalBrowserManager {
     y?: number;
     clearFirst?: boolean;
   }): Promise<{ tabId: string; length: number }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     if (
       typeof opts.ref === "number" ||
       typeof opts.selector === "string" ||
       (typeof opts.x === "number" && typeof opts.y === "number")
     ) {
       await this.click({
-        tabId: conn.targetId,
+        tabId: session.targetId,
         ref: opts.ref,
         selector: opts.selector,
         x: opts.x,
@@ -681,7 +802,7 @@ export class LocalBrowserManager {
     }
     if (opts.clearFirst) {
       await this.evalExpression(
-        conn,
+        session,
         `(() => {
           const el = document.activeElement;
           if (el && ('value' in el)) {
@@ -691,15 +812,15 @@ export class LocalBrowserManager {
         })()`
       );
     }
-    await conn.send("Input.insertText", { text: opts.text });
-    return { tabId: conn.targetId, length: opts.text.length };
+    await session.send("Input.insertText", { text: opts.text });
+    return { tabId: session.targetId, length: opts.text.length };
   }
 
   async press(opts: { tabId?: string; key: string }): Promise<{ tabId: string; key: string }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const def = KEY_DEFINITIONS[opts.key];
     if (def) {
-      await conn.send("Input.dispatchKeyEvent", {
+      await session.send("Input.dispatchKeyEvent", {
         type: "keyDown",
         key: def.key,
         code: def.code,
@@ -707,7 +828,7 @@ export class LocalBrowserManager {
         nativeVirtualKeyCode: def.windowsVirtualKeyCode,
         text: def.text,
       });
-      await conn.send("Input.dispatchKeyEvent", {
+      await session.send("Input.dispatchKeyEvent", {
         type: "keyUp",
         key: def.key,
         code: def.code,
@@ -715,19 +836,19 @@ export class LocalBrowserManager {
         nativeVirtualKeyCode: def.windowsVirtualKeyCode,
       });
     } else if (opts.key.length === 1) {
-      await conn.send("Input.dispatchKeyEvent", {
+      await session.send("Input.dispatchKeyEvent", {
         type: "keyDown",
         key: opts.key,
         text: opts.key,
       });
-      await conn.send("Input.dispatchKeyEvent", {
+      await session.send("Input.dispatchKeyEvent", {
         type: "keyUp",
         key: opts.key,
       });
     } else {
       throw new Error(`Unsupported key: "${opts.key}"`);
     }
-    return { tabId: conn.targetId, key: opts.key };
+    return { tabId: session.targetId, key: opts.key };
   }
 
   async scroll(opts: {
@@ -737,13 +858,13 @@ export class LocalBrowserManager {
     x?: number;
     y?: number;
   }): Promise<{ tabId: string; scrollX: number; scrollY: number }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const x = opts.x ?? 400;
     const y = opts.y ?? 300;
     const deltaX = opts.deltaX ?? 0;
     const deltaY = opts.deltaY ?? 600;
 
-    await conn.send("Input.dispatchMouseEvent", {
+    await session.send("Input.dispatchMouseEvent", {
       type: "mouseWheel",
       x,
       y,
@@ -753,10 +874,10 @@ export class LocalBrowserManager {
 
     await new Promise((r) => setTimeout(r, 150));
     const pos = await this.evalExpression<{ scrollX: number; scrollY: number }>(
-      conn,
+      session,
       `({ scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) })`
     );
-    return { tabId: conn.targetId, ...pos };
+    return { tabId: session.targetId, ...pos };
   }
 
   async screenshot(opts: {
@@ -765,7 +886,7 @@ export class LocalBrowserManager {
     fullPage?: boolean;
     clip?: { x: number; y: number; width: number; height: number; scale?: number };
   } = {}): Promise<{ tabId: string; mimeType: string; dataBase64: string }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const format = opts.format ?? "png";
     const params: Record<string, unknown> = {
       format,
@@ -787,18 +908,18 @@ export class LocalBrowserManager {
       };
     }
 
-    const res = await conn.send<{ data: string }>("Page.captureScreenshot", params);
+    const res = await session.send<{ data: string }>("Page.captureScreenshot", params);
     return {
-      tabId: conn.targetId,
+      tabId: session.targetId,
       mimeType: format === "jpeg" ? "image/jpeg" : "image/png",
       dataBase64: res.data,
     };
   }
 
   async evaluate(opts: { tabId?: string; expression: string }): Promise<{ tabId: string; value: unknown }> {
-    const conn = await this.getConnection(opts.tabId);
-    const value = await this.evalExpression<unknown>(conn, opts.expression);
-    return { tabId: conn.targetId, value };
+    const session = await this.getSession(opts.tabId);
+    const value = await this.evalExpression<unknown>(session, opts.expression);
+    return { tabId: session.targetId, value };
   }
 
   async waitForHuman(opts: {
@@ -808,8 +929,8 @@ export class LocalBrowserManager {
     selector?: string;
     timeoutMs?: number;
   } = {}): Promise<{ tabId: string; cleared: boolean; url: string; title: string; elapsedMs: number }> {
-    const conn = await this.getConnection(opts.tabId);
-    await this.activateTab(conn.targetId);
+    const session = await this.getSession(opts.tabId);
+    await this.activateTab(session.targetId);
 
     const timeoutMs = opts.timeoutMs ?? 120000;
     const start = Date.now();
@@ -824,7 +945,7 @@ export class LocalBrowserManager {
         selectorFound: boolean;
         urlMatched: boolean;
       }>(
-        conn,
+        session,
         `(() => {
           const sel = ${selJson};
           const urlSub = ${urlSubJson};
@@ -849,7 +970,7 @@ export class LocalBrowserManager {
 
       if (!state.challenge && state.selectorFound && state.urlMatched) {
         return {
-          tabId: conn.targetId,
+          tabId: session.targetId,
           cleared: true,
           url: state.url,
           title: state.title,
@@ -861,11 +982,11 @@ export class LocalBrowserManager {
     }
 
     const finalMeta = await this.evalExpression<{ url: string; title: string }>(
-      conn,
+      session,
       `({ url: location.href, title: document.title })`
     );
     return {
-      tabId: conn.targetId,
+      tabId: session.targetId,
       cleared: false,
       url: finalMeta.url,
       title: finalMeta.title,
@@ -884,12 +1005,10 @@ export class LocalBrowserManager {
     filename?: string;
     timeoutMs?: number;
   }): Promise<DownloadResult> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const timeoutMs = opts.timeoutMs ?? 60000;
     const urlJson = JSON.stringify(opts.url);
 
-    // Fetch inside the real page context so Cloudflare cookies, campus proxy session,
-    // Referer, and browser TLS fingerprint are preserved automatically.
     const fetched = await this.evalExpression<{
       ok: boolean;
       status: number;
@@ -899,7 +1018,7 @@ export class LocalBrowserManager {
       base64?: string;
       error?: string;
     }>(
-      conn,
+      session,
       `(async () => {
         try {
           const resp = await fetch(${urlJson}, {
@@ -983,39 +1102,39 @@ export class LocalBrowserManager {
   }
 
   async getConsole(opts: { tabId?: string; limit?: number } = {}): Promise<{ tabId: string; entries: ConsoleEntry[] }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const limit = opts.limit ?? 50;
     return {
-      tabId: conn.targetId,
-      entries: conn.consoleBuffer.slice(-limit),
+      tabId: session.targetId,
+      entries: session.consoleBuffer.slice(-limit),
     };
   }
 
   async getNetwork(opts: { tabId?: string; limit?: number } = {}): Promise<{ tabId: string; entries: NetworkEntry[] }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const limit = opts.limit ?? 50;
     return {
-      tabId: conn.targetId,
-      entries: conn.networkBuffer.slice(-limit),
+      tabId: session.targetId,
+      entries: session.networkBuffer.slice(-limit),
     };
   }
 
   async getCookies(opts: { tabId?: string; urls?: string[] } = {}): Promise<{ tabId: string; cookies: unknown[] }> {
-    const conn = await this.getConnection(opts.tabId);
+    const session = await this.getSession(opts.tabId);
     const params: Record<string, unknown> = {};
     if (opts.urls && opts.urls.length > 0) {
       params.urls = opts.urls;
     }
-    const res = await conn.send<{ cookies: unknown[] }>("Network.getCookies", params);
-    return { tabId: conn.targetId, cookies: res.cookies ?? [] };
+    const res = await session.send<{ cookies: unknown[] }>("Network.getCookies", params);
+    return { tabId: session.targetId, cookies: res.cookies ?? [] };
   }
 
   private async evalExpression<T>(
-    conn: CdpTabConnection,
+    session: TabSession,
     expression: string,
     timeoutMs: number = 30000
   ): Promise<T> {
-    const res = await conn.send<{
+    const res = await session.send<{
       result?: { type: string; value?: T; description?: string };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>(
@@ -1040,10 +1159,11 @@ export class LocalBrowserManager {
   }
 
   dispose(): void {
-    for (const [, conn] of this.connections) {
-      conn.close();
+    if (this.browserConn) {
+      this.browserConn.close();
+      this.browserConn = null;
     }
-    this.connections.clear();
+    this.cachedVersion = null;
   }
 }
 

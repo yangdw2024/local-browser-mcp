@@ -7,7 +7,7 @@
         command: npx
         args:
           - -y
-          - local-browser-mcp
+          - local-browser-mcp@latest
           - serve
           - --auto-launch
         failOnStartupError: false

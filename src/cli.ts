@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-import { discoverBrowsers, launchLocalBrowser, probeCdpEndpoint } from "./browser-launcher.js";
+import {
+  discoverBrowsers,
+  discoverBrowserProfiles,
+  launchLocalBrowser,
+  resolveBrowserEndpoint,
+} from "./browser-launcher.js";
 import { createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
@@ -199,7 +204,8 @@ async function main(): Promise<void> {
   if (command === "doctor") {
     const cdpUrl = typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : "http://127.0.0.1:9222";
     const browsers = discoverBrowsers();
-    const version = await probeCdpEndpoint(cdpUrl, 2500);
+    const endpoint = await resolveBrowserEndpoint(cdpUrl, undefined, 2500);
+    const profiles = discoverBrowserProfiles();
     const clients = detectManagedClients();
     console.log(
       JSON.stringify(
@@ -208,11 +214,16 @@ async function main(): Promise<void> {
           platform: process.platform,
           node: process.version,
           cdpUrl,
-          cdpReachable: Boolean(version),
-          connectedBrowser: version
-            ? { browser: version.Browser, protocolVersion: version["Protocol-Version"] }
+          cdpReachable: Boolean(endpoint),
+          connectedBrowser: endpoint
+            ? {
+                source: endpoint.source,
+                browserHint: endpoint.browserHint,
+                wsUrl: endpoint.wsUrl,
+              }
             : null,
           detectedBrowsers: browsers,
+          detectedProfiles: profiles,
           clients: clients.map((c) => ({
             id: c.id,
             name: c.name,
@@ -220,11 +231,9 @@ async function main(): Promise<void> {
             configured: c.configured,
             configPath: c.configPath,
           })),
-          nextStep: version
-            ? "Ready! Run `local-browser-mcp ui` for the visual setup wizard, or `local-browser-mcp install` to auto-configure detected agents."
-            : "No running CDP browser found at " +
-              cdpUrl +
-              ". Run `local-browser-mcp ui` (visual wizard) or `local-browser-mcp launch` to open Chrome/Edge with remote debugging enabled.",
+          nextStep: endpoint
+            ? "Ready! Your local browser is reachable."
+            : "Open chrome://inspect/#remote-debugging in your Chrome and enable remote debugging, or run `local-browser-mcp launch`.",
         },
         null,
         2

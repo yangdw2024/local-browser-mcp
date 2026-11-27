@@ -2,7 +2,7 @@ import http from "node:http";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
-import { discoverBrowsers, launchLocalBrowser, probeCdpEndpoint } from "./browser-launcher.js";
+import { discoverBrowsers, launchLocalBrowser, resolveBrowserEndpoint } from "./browser-launcher.js";
 import {
   detectManagedClients,
   installForClient,
@@ -170,7 +170,7 @@ function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
   <!-- Step 1: Browser -->
   <div class="card">
     <h2><span class="step-num">1</span>连接你的本机真实浏览器（Chrome / Edge / Brave）</h2>
-    <p class="sub">点击下方按钮会打开一个专属持久化浏览器窗口：在里面登录一次校园网 / WebVPN / 学术出版商，之后所有 AI 都能自动复用你的登录态，绕过 Cloudflare 403。</p>
+    <p class="sub"><b>方式 A（最推荐，直连正在用的日常 Chrome，保留所有已登录账号/Cookie）</b>：在你的 Chrome 地址栏打开 <code>chrome://inspect/#remote-debugging</code>，勾选一次「Allow remote debugging」即可自动连上。<br/><b>方式 B（独立专属窗口）</b>：点击下方按钮打开独立持久化浏览器，登录后永久保存。</p>
     <div class="row">
       <div id="browser-status"><span class="pill warn">正在检测本机浏览器…</span></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -372,15 +372,15 @@ export async function startGuiWizard(opts: GuiWizardOptions = {}): Promise<GuiWi
       try {
         if (req.method === "GET" && url.pathname === "/api/status") {
           const browsers = discoverBrowsers();
-          const version = await probeCdpEndpoint(cdpUrl, 1500);
+          const endpoint = await resolveBrowserEndpoint(cdpUrl, undefined, 1500);
           const clients = detectManagedClients();
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
           res.end(
             JSON.stringify({
               version: PACKAGE_VERSION,
               cdpUrl,
-              cdpReachable: Boolean(version),
-              connectedBrowser: version ? { browser: version.Browser } : null,
+              cdpReachable: Boolean(endpoint),
+              connectedBrowser: endpoint ? { browser: endpoint.browserHint || "Chrome/Edge", source: endpoint.source } : null,
               detectedBrowsers: browsers,
               clients,
             })
