@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { discoverBrowsers } from "./browser-launcher.js";
 import type { ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.1.0";
+export const PACKAGE_VERSION = "0.1.1";
 
 function okJson(data: unknown) {
   return {
