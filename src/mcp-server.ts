@@ -3,7 +3,7 @@ import { z } from "zod";
 import { LocalBrowserManager } from "./cdp-client.js";
 import type { ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.4.0";
+export const PACKAGE_VERSION = "0.4.1";
 
 function okJson(data: unknown) {
   return {
