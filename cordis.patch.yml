@@ -10,3 +10,6 @@
           - serve
           - --auto-launch
         failOnStartupError: false
+    - id: local-browser-mcp-ui
+      name: 'local-browser-mcp'
+      config: {}

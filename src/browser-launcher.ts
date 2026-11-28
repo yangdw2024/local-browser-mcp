@@ -1,8 +1,16 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import type { BrowserDiscoveryResult, CdpVersionInfo } from "./types.js";
+import { loadPreferences } from "./preferences.js";
+import type {
+  BrowserChannel,
+  BrowserDiscoveryResult,
+  BrowserPreferenceChannel,
+  CdpVersionInfo,
+  UserPreferences,
+} from "./types.js";
 
 function fileExists(p: string): boolean {
   try {
@@ -271,42 +279,171 @@ export async function probeCdpEndpoint(
   }
 }
 
+export function inspectUrlForChannel(channel: BrowserChannel): string {
+  if (channel === "edge") return "edge://inspect/#remote-debugging";
+  if (channel === "brave") return "brave://inspect/#remote-debugging";
+  return "chrome://inspect/#remote-debugging";
+}
+
+export function browserMatchesChannel(browserHeader: string | undefined, channel: BrowserChannel): boolean {
+  if (!browserHeader) return false;
+  const lower = browserHeader.toLowerCase();
+  if (channel === "edge") return lower.includes("edg/") || lower.includes("edge");
+  if (channel === "brave") return lower.includes("brave");
+  if (channel === "chrome") return lower.includes("chrome/") && !lower.includes("edg/");
+  return true;
+}
+
+export function isTcpPortOpen(port: number, host: string = "127.0.0.1", timeoutMs: number = 350): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.connect(port, host);
+  });
+}
+
+async function findAvailablePort(startPort: number): Promise<number> {
+  for (let p = startPort; p < startPort + 20; p++) {
+    const busy = await isTcpPortOpen(p, "127.0.0.1", 150);
+    if (!busy) return p;
+  }
+  return startPort;
+}
+
+export interface BrowserEcosystemEntry {
+  channel: BrowserChannel;
+  name: string;
+  executablePath: string;
+  defaultUserDataDir: string;
+  managedProfileDir: string;
+  inspectUrl: string;
+  defaultActivePort: { port: number; wsUrl: string; live: boolean } | null;
+  managedActivePort: { port: number; wsUrl: string; live: boolean } | null;
+  profiles: BrowserProfileSummary[];
+}
+
+export interface BrowserEcosystemReport {
+  preferences: UserPreferences;
+  httpCdp: { url: string; reachable: boolean; browser?: string } | null;
+  browsers: BrowserEcosystemEntry[];
+}
+
+export async function discoverBrowserEcosystem(
+  cdpUrl: string = "http://127.0.0.1:9222",
+  preferencesPath?: string
+): Promise<BrowserEcosystemReport> {
+  const preferences = loadPreferences(preferencesPath);
+  const browsers = discoverBrowsers();
+  const allProfiles = discoverBrowserProfiles();
+  const httpInfo = await probeCdpEndpoint(cdpUrl, 1200);
+
+  const entries: BrowserEcosystemEntry[] = [];
+  for (const b of browsers) {
+    const defPort = readDevToolsActivePort(b.defaultUserDataDir);
+    const mgdDir = getManagedProfileDir(b.channel);
+    const mgdPort = readDevToolsActivePort(mgdDir);
+
+    const defLive = defPort ? await isTcpPortOpen(defPort.port) : false;
+    const mgdLive = mgdPort ? await isTcpPortOpen(mgdPort.port) : false;
+
+    entries.push({
+      channel: b.channel,
+      name: b.name,
+      executablePath: b.executablePath,
+      defaultUserDataDir: b.defaultUserDataDir,
+      managedProfileDir: mgdDir,
+      inspectUrl: inspectUrlForChannel(b.channel),
+      defaultActivePort: defPort ? { port: defPort.port, wsUrl: defPort.wsUrl, live: defLive } : null,
+      managedActivePort: mgdPort ? { port: mgdPort.port, wsUrl: mgdPort.wsUrl, live: mgdLive } : null,
+      profiles: allProfiles.filter((p) => p.channel === b.channel),
+    });
+  }
+
+  return {
+    preferences,
+    httpCdp: {
+      url: cdpUrl,
+      reachable: Boolean(httpInfo),
+      browser: httpInfo?.Browser,
+    },
+    browsers: entries,
+  };
+}
+
 export interface ResolvedBrowserEndpoint {
   wsUrl: string;
   source: "ws-url" | "devtools-active-port" | "http-cdp";
   browserHint?: string;
+  channel?: BrowserChannel;
   userDataDir?: string;
 }
 
 export async function resolveBrowserEndpoint(
   cdpUrl: string,
-  preferredChannel?: BrowserDiscoveryResult["channel"],
+  preferredChannel?: BrowserPreferenceChannel,
   timeoutMs: number = 2000
 ): Promise<ResolvedBrowserEndpoint | null> {
   if (/^wss?:\/\//i.test(cdpUrl)) {
     return { wsUrl: cdpUrl, source: "ws-url" };
   }
 
-  // 1. Check Chrome 136+ chrome://inspect/#remote-debugging (DevToolsActivePort in default User Data)
-  const activePort = discoverDevToolsActivePort(preferredChannel);
+  const browsers = discoverBrowsers();
+  const specificChannel =
+    preferredChannel && preferredChannel !== "auto" ? preferredChannel : undefined;
 
-  // 2. Check traditional HTTP /json/version endpoint
-  const httpInfo = await probeCdpEndpoint(cdpUrl, timeoutMs);
-  if (httpInfo?.webSocketDebuggerUrl) {
-    return {
-      wsUrl: httpInfo.webSocketDebuggerUrl,
-      source: "http-cdp",
-      browserHint: httpInfo.Browser,
-    };
+  const ordered = specificChannel
+    ? browsers.filter((b) => b.channel === specificChannel)
+    : browsers;
+
+  // 1. Check live DevToolsActivePort in the preferred browser(s) default User Data
+  for (const b of ordered) {
+    const info = readDevToolsActivePort(b.defaultUserDataDir);
+    if (info && (await isTcpPortOpen(info.port))) {
+      return {
+        wsUrl: info.wsUrl,
+        source: "devtools-active-port",
+        browserHint: b.name,
+        channel: b.channel,
+        userDataDir: b.defaultUserDataDir,
+      };
+    }
   }
 
-  if (activePort) {
-    return {
-      wsUrl: activePort.wsUrl,
-      source: "devtools-active-port",
-      browserHint: activePort.browserName,
-      userDataDir: activePort.userDataDir,
-    };
+  // 2. Check live DevToolsActivePort in managed profile(s)
+  for (const b of ordered) {
+    const mgd = getManagedProfileDir(b.channel);
+    const info = readDevToolsActivePort(mgd);
+    if (info && (await isTcpPortOpen(info.port))) {
+      return {
+        wsUrl: info.wsUrl,
+        source: "devtools-active-port",
+        browserHint: b.name,
+        channel: b.channel,
+        userDataDir: mgd,
+      };
+    }
+  }
+
+  // 3. Check traditional HTTP /json/version endpoint (respecting explicit channel preference when set)
+  const httpInfo = await probeCdpEndpoint(cdpUrl, timeoutMs);
+  if (httpInfo?.webSocketDebuggerUrl) {
+    if (!specificChannel || browserMatchesChannel(httpInfo.Browser, specificChannel)) {
+      return {
+        wsUrl: httpInfo.webSocketDebuggerUrl,
+        source: "http-cdp",
+        browserHint: httpInfo.Browser,
+      };
+    }
   }
 
   return null;
@@ -314,7 +451,7 @@ export async function resolveBrowserEndpoint(
 
 export interface LaunchBrowserOptions {
   port?: number;
-  channel?: "chrome" | "edge" | "brave" | "chromium";
+  channel?: BrowserChannel;
   browserPath?: string;
   userDataDir?: string;
   profileDirectory?: string;
@@ -334,20 +471,42 @@ export interface LaunchBrowserResult {
 export async function launchLocalBrowser(
   opts: LaunchBrowserOptions = {}
 ): Promise<LaunchBrowserResult> {
-  const port = opts.port ?? 9222;
-  const cdpUrl = `http://127.0.0.1:${port}`;
+  const requestedPort = opts.port ?? 9222;
+  const requestedCdpUrl = `http://127.0.0.1:${requestedPort}`;
 
-  // If already running and reachable, reuse it immediately
-  const existing = await probeCdpEndpoint(cdpUrl, 1500);
-  if (existing) {
+  // Reuse existing browser ONLY if no conflicting channel was explicitly requested
+  const existing = await probeCdpEndpoint(requestedCdpUrl, 1200);
+  if (existing && (!opts.channel || browserMatchesChannel(existing.Browser, opts.channel))) {
     return {
-      cdpUrl,
+      cdpUrl: requestedCdpUrl,
       executablePath: opts.browserPath ?? "(already running)",
       userDataDir: opts.userDataDir ?? "(existing browser session)",
       pid: undefined,
       version: existing,
     };
   }
+
+  // Also check if the requested channel already has a live DevToolsActivePort
+  if (opts.channel) {
+    const liveExisting = await resolveBrowserEndpoint(requestedCdpUrl, opts.channel, 800);
+    if (liveExisting && liveExisting.source === "devtools-active-port") {
+      return {
+        cdpUrl: `ws://127.0.0.1:${new URL(liveExisting.wsUrl).port}`,
+        executablePath: opts.browserPath ?? "(already running)",
+        userDataDir: liveExisting.userDataDir ?? "(existing browser session)",
+        pid: undefined,
+        version: {
+          Browser: liveExisting.browserHint ?? opts.channel,
+          "Protocol-Version": "1.3",
+          "User-Agent": "",
+          webSocketDebuggerUrl: liveExisting.wsUrl,
+        },
+      };
+    }
+  }
+
+  const port = await findAvailablePort(requestedPort);
+  const cdpUrl = `http://127.0.0.1:${port}`;
 
   const discovered = discoverBrowsers();
   let chosen: BrowserDiscoveryResult | undefined;

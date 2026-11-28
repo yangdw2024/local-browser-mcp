@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Local browser bridge (MCP)",
-    "description": "Connects your AI agent to your real local Chrome/Edge/Brave browser via CDP — preserving real browser fingerprint, cookies, campus/institutional login, Cloudflare human-in-the-loop verification, and direct PDF/SI downloads.",
+    "description": "Connects your AI agent to your real local Chrome, Edge, or Brave browser via CDP — auto-discovers installed browsers and user profiles, provides a Settings → Local browser switcher, preserves real fingerprint/cookies/institutional login, supports Cloudflare human-in-the-loop verification, and downloads PDF/SI files.",
     "detail": "docs/DETAIL.md"
   }
 }

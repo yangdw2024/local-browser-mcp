@@ -1,16 +1,27 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { launchLocalBrowser, resolveBrowserEndpoint } from "./browser-launcher.js";
+import {
+  browserMatchesChannel,
+  discoverBrowserEcosystem,
+  launchLocalBrowser,
+  resolveBrowserEndpoint,
+  type BrowserEcosystemReport,
+} from "./browser-launcher.js";
+import { loadPreferences, savePreferences } from "./preferences.js";
 import type {
+  BrowserPreferenceChannel,
   CdpTargetInfo,
   CdpVersionInfo,
   ConsoleEntry,
   DownloadResult,
+  ExtractedLink,
   NetworkEntry,
   ServerConfig,
   SnapshotNode,
   SnapshotResult,
+  UserPreferences,
 } from "./types.js";
 
 interface PendingRequest {
@@ -262,6 +273,7 @@ class CdpBrowserConnection {
   private closed = false;
   private sessionsBySessionId = new Map<string, TabSession>();
   private sessionsByTargetId = new Map<string, TabSession>();
+  private browserEventListeners = new Set<(method: string, params: Record<string, unknown>) => void>();
 
   constructor(
     public readonly wsUrl: string,
@@ -273,6 +285,11 @@ class CdpBrowserConnection {
     ws.on("message", (raw) => this.handleMessage(raw.toString()));
     ws.on("close", () => this.handleClose("CDP browser WebSocket closed"));
     ws.on("error", (err) => this.handleClose(`CDP browser WebSocket error: ${err.message}`));
+  }
+
+  onBrowserEvent(listener: (method: string, params: Record<string, unknown>) => void): () => void {
+    this.browserEventListeners.add(listener);
+    return () => this.browserEventListeners.delete(listener);
   }
 
   static async connect(
@@ -426,6 +443,18 @@ class CdpBrowserConnection {
       if (session) {
         session.dispatchEvent(msg.method, msg.params ?? {});
       }
+      return;
+    }
+
+    if (msg.method) {
+      const params = msg.params ?? {};
+      for (const listener of this.browserEventListeners) {
+        try {
+          listener(msg.method, params);
+        } catch {
+          // ignore listener errors
+        }
+      }
     }
   }
 
@@ -445,23 +474,90 @@ class CdpBrowserConnection {
 export class LocalBrowserManager {
   private browserConn: CdpBrowserConnection | null = null;
   private cachedVersion: CdpVersionInfo | null = null;
+  private connectedChannel: BrowserPreferenceChannel = "auto";
   private lastSnapshots = new Map<string, SnapshotResult>();
   private activeTabId: string | null = null;
 
   constructor(public readonly config: ServerConfig) {}
 
   private get cdpBase(): string {
-    return this.config.cdpUrl.replace(/\/+$/, "");
+    const prefs = this.getEffectivePreferences();
+    return (prefs.cdpUrl || this.config.cdpUrl).replace(/\/+$/, "");
+  }
+
+  getEffectivePreferences(): UserPreferences {
+    const stored = loadPreferences(this.config.preferencesPath);
+    const channel: BrowserPreferenceChannel =
+      this.config.browserChannelExplicit && this.config.browserChannel
+        ? this.config.browserChannel
+        : stored.preferredChannel !== "auto"
+          ? stored.preferredChannel
+          : this.config.browserChannel ?? "auto";
+    return {
+      ...stored,
+      preferredChannel: channel,
+      preferredProfile: stored.preferredProfile ?? this.config.profileDirectory,
+      downloadDir: stored.downloadDir ?? this.config.downloadDir,
+      autoLaunch: stored.autoLaunch ?? this.config.autoLaunch,
+    };
+  }
+
+  resetConnection(): void {
+    if (this.browserConn) {
+      this.browserConn.close();
+      this.browserConn = null;
+    }
+    this.cachedVersion = null;
+    this.activeTabId = null;
+    this.lastSnapshots.clear();
+  }
+
+  async discoverEcosystem(): Promise<BrowserEcosystemReport> {
+    return discoverBrowserEcosystem(this.cdpBase, this.config.preferencesPath);
+  }
+
+  async selectBrowser(opts: {
+    channel: BrowserPreferenceChannel;
+    profileDirectory?: string;
+    downloadDir?: string;
+  }): Promise<{ preferences: UserPreferences; ecosystem: BrowserEcosystemReport }> {
+    const patch: Partial<UserPreferences> = {
+      preferredChannel: opts.channel,
+    };
+    if ("profileDirectory" in opts) {
+      patch.preferredProfile = opts.profileDirectory;
+    }
+    if ("downloadDir" in opts) {
+      patch.downloadDir = opts.downloadDir;
+    }
+    const preferences = savePreferences(patch, this.config.preferencesPath);
+    this.resetConnection();
+    const ecosystem = await this.discoverEcosystem();
+    return { preferences, ecosystem };
   }
 
   private async getBrowserConnection(): Promise<CdpBrowserConnection> {
+    const prefs = this.getEffectivePreferences();
+    const desiredChannel = prefs.preferredChannel;
+
+    // If user switched preferred browser externally (e.g. via DSH Settings or GUI Wizard),
+    // automatically drop mismatched connection and reconnect to the selected browser!
     if (this.browserConn && this.browserConn.isOpen()) {
-      return this.browserConn;
+      const currentHeader = this.cachedVersion?.Browser;
+      const matchesDesired =
+        desiredChannel === "auto" ||
+        this.connectedChannel === desiredChannel ||
+        (currentHeader && browserMatchesChannel(currentHeader, desiredChannel));
+
+      if (matchesDesired) {
+        return this.browserConn;
+      }
+      this.resetConnection();
     }
 
     const resolved = await resolveBrowserEndpoint(
       this.cdpBase,
-      this.config.browserChannel,
+      desiredChannel,
       2000
     );
 
@@ -477,21 +573,23 @@ export class LocalBrowserManager {
           }
         );
         this.browserConn = conn;
+        this.connectedChannel = resolved.channel ?? desiredChannel;
         return conn;
       } catch {
         // Stale DevToolsActivePort or closed browser; fall through to auto-launch if enabled
       }
     }
 
-    if (this.config.autoLaunch) {
+    if (prefs.autoLaunch ?? this.config.autoLaunch) {
       const portMatch = this.cdpBase.match(/:(\d+)$/);
       const port = portMatch ? Number(portMatch[1]) : 9222;
+      const launchChannel = desiredChannel !== "auto" ? desiredChannel : this.config.browserChannel;
       const launched = await launchLocalBrowser({
         port,
-        channel: this.config.browserChannel,
+        channel: launchChannel,
         browserPath: this.config.browserPath,
         userDataDir: this.config.userDataDir,
-        profileDirectory: this.config.profileDirectory,
+        profileDirectory: prefs.preferredProfile ?? this.config.profileDirectory,
         waitTimeoutMs: this.config.connectTimeoutMs,
       });
       const conn = await CdpBrowserConnection.connect(
@@ -504,14 +602,15 @@ export class LocalBrowserManager {
         }
       );
       this.browserConn = conn;
+      this.connectedChannel = launchChannel ?? "auto";
       this.cachedVersion = launched.version;
       return conn;
     }
 
     throw new Error(
       `Cannot reach local browser CDP endpoint (${this.cdpBase} or DevToolsActivePort). ` +
-        `Either open chrome://inspect/#remote-debugging in your existing Chrome and enable remote debugging, ` +
-        `or run \`npx local-browser-mcp launch\`.`
+        `Either open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging) and enable remote debugging, ` +
+        `or run \`npx local-browser-mcp ui\` / \`launch\`.`
     );
   }
 
@@ -994,9 +1093,86 @@ export class LocalBrowserManager {
     };
   }
 
+  async extractLinks(opts: { tabId?: string; includeOther?: boolean } = {}): Promise<{
+    tabId: string;
+    url: string;
+    title: string;
+    links: ExtractedLink[];
+  }> {
+    const session = await this.getSession(opts.tabId);
+    const includeOther = Boolean(opts.includeOther);
+    const data = await this.evalExpression<{
+      url: string;
+      title: string;
+      links: ExtractedLink[];
+    }>(
+      session,
+      `(() => {
+        const seen = new Set();
+        const links = [];
+        function add(category, text, url, source) {
+          if (!url || typeof url !== 'string') return;
+          const cleanUrl = url.trim();
+          if (!cleanUrl || cleanUrl.startsWith('javascript:') || cleanUrl.startsWith('#')) return;
+          if (seen.has(cleanUrl)) return;
+          seen.add(cleanUrl);
+          links.push({ category, text: (text || '').replace(/\\s+/g, ' ').trim().slice(0, 160), url: cleanUrl, source });
+        }
+
+        for (const meta of document.querySelectorAll('meta[name="citation_pdf_url"], meta[name="citation_fulltext_html_url"]')) {
+          const c = meta.getAttribute('content');
+          if (c) add('pdf', meta.getAttribute('name') || 'citation_pdf_url', c, 'meta');
+        }
+
+        for (const a of document.querySelectorAll('a[href]')) {
+          const href = a.href || a.getAttribute('href') || '';
+          const text = (a.innerText || a.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim();
+          const lowUrl = href.toLowerCase();
+          const lowText = text.toLowerCase();
+
+          if (
+            lowUrl.includes('/pdf') ||
+            lowUrl.includes('.pdf') ||
+            lowUrl.includes('epdf') ||
+            lowText.includes('download pdf') ||
+            lowText === 'pdf' ||
+            lowText.includes('full text pdf')
+          ) {
+            add('pdf', text || 'PDF', href, 'anchor');
+          } else if (
+            lowUrl.includes('suppl') ||
+            lowUrl.includes('supporting') ||
+            lowUrl.includes('/si/') ||
+            lowUrl.includes('moesm') ||
+            lowText.includes('supporting information') ||
+            lowText.includes('supplementary') ||
+            lowText.includes('electronic supplementary') ||
+            /\\bsi\\b/i.test(text)
+          ) {
+            add('si', text || 'Supporting Information', href, 'anchor');
+          } else if (
+            /\\.(zip|docx?|xlsx?|csv|cif|tar\\.gz|7z)(\\?|$)/i.test(lowUrl) ||
+            lowText.includes('dataset') ||
+            lowText.includes('source data')
+          ) {
+            add('dataset', text || 'Dataset', href, 'anchor');
+          } else if (lowUrl.includes('doi.org/10.')) {
+            add('doi', text || 'DOI', href, 'anchor');
+          } else if (${includeOther}) {
+            add('other', text || href, href, 'anchor');
+          }
+        }
+
+        return { url: location.href, title: document.title, links: links.slice(0, 200) };
+      })()`
+    );
+    return { ...data, tabId: session.targetId };
+  }
+
   /**
    * Downloads a URL (PDF, SI zip/docx, image, etc.) using the real browser's
    * authenticated session, cookies, TLS fingerprint, and institutional access.
+   * Falls back to native browser CDP download when in-page fetch() is blocked by CORS.
    */
   async downloadFile(opts: {
     tabId?: string;
@@ -1008,6 +1184,7 @@ export class LocalBrowserManager {
     const session = await this.getSession(opts.tabId);
     const timeoutMs = opts.timeoutMs ?? 60000;
     const urlJson = JSON.stringify(opts.url);
+    const defaultDir = this.getEffectivePreferences().downloadDir || this.config.downloadDir;
 
     const fetched = await this.evalExpression<{
       ok: boolean;
@@ -1060,45 +1237,171 @@ export class LocalBrowserManager {
       timeoutMs
     );
 
-    if (!fetched.ok || !fetched.base64) {
-      throw new Error(
-        `Browser fetch failed for ${opts.url} (status ${fetched.status}): ${fetched.error ?? "unknown error"}. ` +
-          `Tip: Navigate to the publisher domain first so same-origin credentials and Cloudflare clearance apply, or solve any CAPTCHA via browser_wait_for_human.`
-      );
+    if (fetched.ok && fetched.base64) {
+      const buffer = Buffer.from(fetched.base64, "base64");
+      const inferredName =
+        opts.filename ||
+        extractFilenameFromDisposition(fetched.contentDisposition) ||
+        inferFilenameFromUrl(fetched.finalUrl, fetched.contentType);
+
+      const targetPath = resolveDownloadTargetPath(opts.savePath, defaultDir, inferredName);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, buffer);
+
+      return {
+        url: opts.url,
+        finalUrl: fetched.finalUrl,
+        status: fetched.status,
+        contentType: fetched.contentType,
+        filename: path.basename(targetPath),
+        savedPath: targetPath,
+        sizeBytes: buffer.length,
+        method: "browser-fetch",
+      };
     }
 
-    const buffer = Buffer.from(fetched.base64, "base64");
-    const inferredName =
-      opts.filename ||
-      extractFilenameFromDisposition(fetched.contentDisposition) ||
-      inferFilenameFromUrl(fetched.finalUrl, fetched.contentType);
-
-    let targetPath: string;
-    if (opts.savePath) {
-      const resolved = path.resolve(opts.savePath);
-      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-        targetPath = path.join(resolved, inferredName);
-      } else {
-        targetPath = resolved;
+    // Fallback: native CDP browser download (handles cross-origin CDN redirects / CORS blocks)
+    if (fetched.status === 0 || fetched.status === 403 || fetched.status === 401) {
+      try {
+        return await this.downloadViaCdp(session, opts.url, opts.savePath, defaultDir, opts.filename, timeoutMs);
+      } catch (cdpErr) {
+        throw new Error(
+          `Browser fetch failed (${fetched.error ?? `HTTP ${fetched.status}`}) and CDP native download fallback failed: ${
+            cdpErr instanceof Error ? cdpErr.message : String(cdpErr)
+          }. Tip: Ensure you are logged in on this browser or solve any CAPTCHA via browser_wait_for_human.`
+        );
       }
-    } else {
-      fs.mkdirSync(this.config.downloadDir, { recursive: true });
-      targetPath = path.join(this.config.downloadDir, inferredName);
     }
 
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    fs.writeFileSync(targetPath, buffer);
+    throw new Error(
+      `Browser fetch failed for ${opts.url} (status ${fetched.status}): ${fetched.error ?? "unknown error"}. ` +
+        `Tip: Navigate to the publisher domain first so same-origin credentials and Cloudflare clearance apply, or solve any CAPTCHA via browser_wait_for_human.`
+    );
+  }
 
-    return {
-      url: opts.url,
-      finalUrl: fetched.finalUrl,
-      status: fetched.status,
-      contentType: fetched.contentType,
-      filename: path.basename(targetPath),
-      savedPath: targetPath,
-      sizeBytes: buffer.length,
-      method: "browser-fetch",
-    };
+  private async downloadViaCdp(
+    session: TabSession,
+    url: string,
+    savePath: string | undefined,
+    defaultDir: string,
+    explicitFilename: string | undefined,
+    timeoutMs: number
+  ): Promise<DownloadResult> {
+    const conn = await this.getBrowserConnection();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-dl-"));
+    let offBrowser: (() => void) | undefined;
+    let offPage: (() => void) | undefined;
+
+    try {
+      try {
+        await conn.send("Browser.setDownloadBehavior", {
+          behavior: "allowAndName",
+          downloadPath: tmpDir,
+          eventsEnabled: true,
+        });
+      } catch {
+        await session.send("Page.setDownloadBehavior", {
+          behavior: "allow",
+          downloadPath: tmpDir,
+        });
+      }
+
+      let activeGuid: string | undefined;
+      let suggestedFilename = explicitFilename || inferFilenameFromUrl(url, "");
+      let finalUrl = url;
+
+      const completionPromise = new Promise<{ guid?: string; filename: string; filePath?: string }>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`CDP download timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+
+        const handleEvent = (method: string, params: Record<string, unknown>) => {
+          if (method === "Browser.downloadWillBegin" || method === "Page.downloadWillBegin") {
+            const guid = typeof params.guid === "string" ? params.guid : undefined;
+            if (!activeGuid) {
+              activeGuid = guid;
+              if (typeof params.suggestedFilename === "string" && params.suggestedFilename) {
+                suggestedFilename = explicitFilename || sanitizeFilename(params.suggestedFilename);
+              }
+              if (typeof params.url === "string" && params.url) {
+                finalUrl = params.url;
+              }
+            }
+          } else if (method === "Browser.downloadProgress" || method === "Page.downloadProgress") {
+            const guid = typeof params.guid === "string" ? params.guid : undefined;
+            if (activeGuid && guid && guid !== activeGuid) return;
+            const state = String(params.state ?? "");
+            if (state === "completed") {
+              clearTimeout(timer);
+              const fp = typeof params.filePath === "string" ? params.filePath : undefined;
+              resolve({ guid, filename: suggestedFilename, filePath: fp });
+            } else if (state === "canceled") {
+              clearTimeout(timer);
+              reject(new Error("Browser download was canceled"));
+            }
+          }
+        };
+
+        offBrowser = conn.onBrowserEvent(handleEvent);
+        offPage = session.onEvent(handleEvent);
+      });
+
+      // Trigger download via temporary anchor click inside the authenticated page
+      const urlJson = JSON.stringify(url);
+      await this.evalExpression(
+        session,
+        `(() => {
+          const a = document.createElement('a');
+          a.href = ${urlJson};
+          a.download = '';
+          a.rel = 'noopener';
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => a.remove(), 1000);
+        })()`
+      );
+
+      const done = await completionPromise;
+
+      // Locate downloaded file in tmpDir
+      let srcFile = done.filePath && fs.existsSync(done.filePath) ? done.filePath : undefined;
+      if (!srcFile) {
+        const files = fs.readdirSync(tmpDir).filter((f) => !f.endsWith(".crdownload") && !f.endsWith(".tmp"));
+        if (files.length > 0) {
+          srcFile = path.join(tmpDir, files[0]);
+        }
+      }
+      if (!srcFile || !fs.existsSync(srcFile)) {
+        throw new Error("Download completed event fired but no file was found on disk");
+      }
+
+      const finalName = explicitFilename || done.filename || path.basename(srcFile);
+      const targetPath = resolveDownloadTargetPath(savePath, defaultDir, finalName);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.copyFileSync(srcFile, targetPath);
+      const stat = fs.statSync(targetPath);
+
+      return {
+        url,
+        finalUrl,
+        status: 200,
+        contentType: "application/octet-stream",
+        filename: path.basename(targetPath),
+        savedPath: targetPath,
+        sizeBytes: stat.size,
+        method: "cdp-download",
+      };
+    } finally {
+      offBrowser?.();
+      offPage?.();
+      try {
+        await conn.send("Browser.setDownloadBehavior", { behavior: "default" });
+      } catch {
+        // ignore
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   async getConsole(opts: { tabId?: string; limit?: number } = {}): Promise<{ tabId: string; entries: ConsoleEntry[] }> {
@@ -1165,6 +1468,22 @@ export class LocalBrowserManager {
     }
     this.cachedVersion = null;
   }
+}
+
+function resolveDownloadTargetPath(
+  savePath: string | undefined,
+  defaultDir: string,
+  inferredName: string
+): string {
+  if (savePath) {
+    const resolved = path.resolve(savePath);
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return path.join(resolved, inferredName);
+    }
+    return resolved;
+  }
+  fs.mkdirSync(defaultDir, { recursive: true });
+  return path.join(defaultDir, inferredName);
 }
 
 export function sanitizeFilename(name: string): string {

@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import {
-  discoverBrowsers,
-  discoverBrowserProfiles,
+  discoverBrowserEcosystem,
   launchLocalBrowser,
   resolveBrowserEndpoint,
 } from "./browser-launcher.js";
+import { normalizeChannel, savePreferences } from "./preferences.js";
 import { createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
@@ -58,12 +58,18 @@ USAGE:
 
 COMMANDS:
   ui          Open the visual one-click Web Setup Wizard in your browser (easiest!)
+  select      Choose preferred local browser (auto | chrome | edge | brave | chromium)
   install     Auto-detect installed AI agents and write MCP config (with automatic backups)
   uninstall   Remove local-browser-mcp from configured AI agents
   launch      Launch your local Chrome/Edge/Brave with --remote-debugging-port enabled
   doctor      Check detected browsers, CDP connectivity, and configured AI agents
   serve       Start the MCP server (default command when omitted)
   setup       Print copy-paste MCP config snippets for all supported agents
+
+OPTIONS (select):
+  --channel <name>          auto | chrome | edge | brave | chromium
+  --profile-dir <name>      Optional browser profile directory (e.g. "Default", "Profile 18")
+  --download-dir <dir>      Optional persistent default download directory
 
 OPTIONS (ui):
   --port <num>              Wizard HTTP port (default: random free port)
@@ -201,11 +207,26 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "select") {
+    const channelRaw = typeof flags.channel === "string" ? flags.channel : positional[1];
+    if (!channelRaw) {
+      const ecosystem = await discoverBrowserEcosystem();
+      console.log(JSON.stringify(ecosystem, null, 2));
+      return;
+    }
+    const prefs = savePreferences({
+      preferredChannel: normalizeChannel(channelRaw),
+      ...(typeof flags["profile-dir"] === "string" ? { preferredProfile: flags["profile-dir"] } : {}),
+      ...(typeof flags["download-dir"] === "string" ? { downloadDir: flags["download-dir"] } : {}),
+    });
+    console.log(JSON.stringify({ saved: true, preferences: prefs }, null, 2));
+    return;
+  }
+
   if (command === "doctor") {
     const cdpUrl = typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : "http://127.0.0.1:9222";
-    const browsers = discoverBrowsers();
-    const endpoint = await resolveBrowserEndpoint(cdpUrl, undefined, 2500);
-    const profiles = discoverBrowserProfiles();
+    const ecosystem = await discoverBrowserEcosystem(cdpUrl);
+    const endpoint = await resolveBrowserEndpoint(cdpUrl, ecosystem.preferences.preferredChannel, 2500);
     const clients = detectManagedClients();
     console.log(
       JSON.stringify(
@@ -215,15 +236,16 @@ async function main(): Promise<void> {
           node: process.version,
           cdpUrl,
           cdpReachable: Boolean(endpoint),
+          preferences: ecosystem.preferences,
           connectedBrowser: endpoint
             ? {
                 source: endpoint.source,
                 browserHint: endpoint.browserHint,
+                channel: endpoint.channel,
                 wsUrl: endpoint.wsUrl,
               }
             : null,
-          detectedBrowsers: browsers,
-          detectedProfiles: profiles,
+          detectedBrowsers: ecosystem.browsers,
           clients: clients.map((c) => ({
             id: c.id,
             name: c.name,
@@ -233,7 +255,7 @@ async function main(): Promise<void> {
           })),
           nextStep: endpoint
             ? "Ready! Your local browser is reachable."
-            : "Open chrome://inspect/#remote-debugging in your Chrome and enable remote debugging, or run `local-browser-mcp launch`.",
+            : "Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging) and enable remote debugging, or run `local-browser-mcp ui`.",
         },
         null,
         2

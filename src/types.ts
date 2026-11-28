@@ -1,3 +1,6 @@
+export type BrowserChannel = "chrome" | "edge" | "brave" | "chromium";
+export type BrowserPreferenceChannel = "auto" | BrowserChannel;
+
 export interface CdpVersionInfo {
   Browser: string;
   "Protocol-Version": string;
@@ -20,9 +23,25 @@ export interface CdpTargetInfo {
 
 export interface BrowserDiscoveryResult {
   name: string;
-  channel: "chrome" | "edge" | "brave" | "chromium";
+  channel: BrowserChannel;
   executablePath: string;
   defaultUserDataDir: string;
+}
+
+export interface UserPreferences {
+  preferredChannel: BrowserPreferenceChannel;
+  preferredProfile?: string;
+  cdpUrl?: string;
+  downloadDir?: string;
+  autoLaunch?: boolean;
+  updatedAt?: string;
+}
+
+export interface ExtractedLink {
+  category: "pdf" | "si" | "dataset" | "doi" | "other";
+  text: string;
+  url: string;
+  source: "anchor" | "meta";
 }
 
 export interface SnapshotNode {
@@ -91,9 +110,11 @@ export interface ServerConfig {
   host: string;
   downloadDir: string;
   autoLaunch: boolean;
-  browserChannel?: "chrome" | "edge" | "brave" | "chromium";
+  browserChannel?: BrowserChannel;
+  browserChannelExplicit?: boolean;
   browserPath?: string;
   userDataDir?: string;
   profileDirectory?: string;
   connectTimeoutMs: number;
+  preferencesPath?: string;
 }

@@ -1,10 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { LocalBrowserManager } from "./cdp-client.js";
-import { discoverBrowsers } from "./browser-launcher.js";
 import type { ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.3.1";
+export const PACKAGE_VERSION = "0.4.0";
 
 function okJson(data: unknown) {
   return {
@@ -34,22 +33,27 @@ export function createMcpServer(manager: LocalBrowserManager): McpServer {
       try {
         const version = await manager.ensureConnected();
         const tabs = await manager.listTabs();
+        const preferences = manager.getEffectivePreferences();
         return okJson({
           connected: true,
           cdpUrl: manager.config.cdpUrl,
-          downloadDir: manager.config.downloadDir,
+          downloadDir: preferences.downloadDir ?? manager.config.downloadDir,
+          preferredChannel: preferences.preferredChannel,
+          preferredProfile: preferences.preferredProfile,
           browser: version.Browser,
           protocolVersion: version["Protocol-Version"],
           userAgent: version["User-Agent"],
           openTabs: tabs.length,
         });
       } catch (err) {
+        const ecosystem = await manager.discoverEcosystem();
         return okJson({
           connected: false,
           cdpUrl: manager.config.cdpUrl,
+          preferences: ecosystem.preferences,
           error: err instanceof Error ? err.message : String(err),
-          detectedBrowsers: discoverBrowsers(),
-          hint: "Run `npx local-browser-mcp launch` to start your local Chrome/Edge with remote debugging enabled.",
+          detectedBrowsers: ecosystem.browsers,
+          hint: "Enable chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging) in your browser, or run `npx local-browser-mcp ui`.",
         });
       }
     }
@@ -400,6 +404,81 @@ export function createMcpServer(manager: LocalBrowserManager): McpServer {
   );
 
   server.tool(
+    "browser_discover",
+    "Auto-discover all installed local browsers (Chrome, Edge, Brave, Chromium), their live remote-debugging status, all user profiles/accounts, and the active browser preference.",
+    {},
+    async () => {
+      try {
+        const ecosystem = await manager.discoverEcosystem();
+        return okJson(ecosystem);
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    "browser_select",
+    "Switch the preferred local browser (auto, chrome, edge, brave, chromium) and optional profile directory, persist the choice, and immediately switch the active CDP connection on the next call.",
+    {
+      channel: z
+        .enum(["auto", "chrome", "edge", "brave", "chromium"])
+        .describe("Preferred browser channel (use 'auto' for automatic selection)."),
+      profile_directory: z
+        .string()
+        .optional()
+        .describe("Optional browser profile directory name (e.g. 'Default', 'Profile 18')."),
+      download_dir: z
+        .string()
+        .optional()
+        .describe("Optional persistent default download directory."),
+    },
+    async (args) => {
+      try {
+        const res = await manager.selectBrowser({
+          channel: args.channel,
+          profileDirectory: args.profile_directory,
+          downloadDir: args.download_dir,
+        });
+        return okJson({
+          saved: true,
+          preferences: res.preferences,
+          browsers: res.ecosystem.browsers.map((b) => ({
+            channel: b.channel,
+            name: b.name,
+            inspectUrl: b.inspectUrl,
+            liveDefaultDebug: Boolean(b.defaultActivePort?.live),
+            liveManagedDebug: Boolean(b.managedActivePort?.live),
+            profileCount: b.profiles.length,
+          })),
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
+    "browser_extract_links",
+    "Scan the current page for PDF, Supporting Information (SI), dataset (.zip/.docx/.xlsx/.csv/.cif), and DOI links, returning categorized URLs ready for browser_download.",
+    {
+      tab_id: z.string().optional().describe("Target tab id."),
+      include_other: z.boolean().optional().describe("Include general non-academic links as well (default: false)."),
+    },
+    async (args) => {
+      try {
+        const res = await manager.extractLinks({
+          tabId: args.tab_id,
+          includeOther: args.include_other,
+        });
+        return okJson(res);
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.tool(
     "browser_close_tab",
     "Close a specific tab (or the current active tab) in the connected local browser.",
     {
@@ -425,18 +504,21 @@ export function createDefaultConfig(overrides: Partial<ServerConfig> = {}): Serv
     process.env.LOCAL_BROWSER_DOWNLOAD_DIR ||
     process.cwd();
 
+  const envChannel = process.env.LOCAL_BROWSER_CHANNEL as ServerConfig["browserChannel"] | undefined;
+  const explicitChannel = overrides.browserChannel ?? envChannel;
+
   return {
     cdpUrl,
     port: overrides.port ?? Number(process.env.LOCAL_BROWSER_HTTP_PORT || 3845),
     host: overrides.host ?? process.env.LOCAL_BROWSER_HTTP_HOST ?? "127.0.0.1",
     downloadDir,
     autoLaunch: overrides.autoLaunch ?? process.env.LOCAL_BROWSER_AUTO_LAUNCH === "1",
-    browserChannel:
-      overrides.browserChannel ??
-      (process.env.LOCAL_BROWSER_CHANNEL as ServerConfig["browserChannel"] | undefined),
+    browserChannel: explicitChannel,
+    browserChannelExplicit: Boolean(explicitChannel),
     browserPath: overrides.browserPath ?? process.env.LOCAL_BROWSER_PATH,
     userDataDir: overrides.userDataDir ?? process.env.LOCAL_BROWSER_USER_DATA_DIR,
     profileDirectory: overrides.profileDirectory ?? process.env.LOCAL_BROWSER_PROFILE_DIR,
     connectTimeoutMs: overrides.connectTimeoutMs ?? 15000,
+    preferencesPath: overrides.preferencesPath,
   };
 }

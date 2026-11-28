@@ -20,10 +20,17 @@ test("GUI wizard serves HTML, enforces CSRF token, and returns status JSON", asy
       headers: { "X-CSRF-Token": handle.csrfToken },
     });
     assert.equal(auth.status, 200);
-    const data = (await auth.json()) as { clients: unknown[]; detectedBrowsers: unknown[] };
+    const data = (await auth.json()) as {
+      clients: unknown[];
+      detectedBrowsers: unknown[];
+      preferences: { preferredChannel: string };
+      ecosystem: { browsers: unknown[] };
+    };
     assert.ok(Array.isArray(data.clients));
     assert.ok(data.clients.length >= 5);
     assert.ok(Array.isArray(data.detectedBrowsers));
+    assert.equal(typeof data.preferences.preferredChannel, "string");
+    assert.ok(Array.isArray(data.ecosystem.browsers));
   } finally {
     await handle.close();
   }
