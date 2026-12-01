@@ -1,5 +1,37 @@
 export type BrowserChannel = "chrome" | "edge" | "brave" | "chromium";
 export type BrowserPreferenceChannel = "auto" | BrowserChannel;
+export type BrowserProfileMode = "research" | "managed" | "attach";
+
+export type SecurityMode = "standard" | "research-strict" | "custom";
+export type WritePolicy = "read-only" | "confirm-cross-origin" | "allow-allowlisted" | "unrestricted";
+export type ToolPrivilegeTier = "read" | "navigate" | "write";
+
+export interface SecurityPolicyConfig {
+  mode: SecurityMode;
+  writePolicy: WritePolicy;
+  allowEvaluate: boolean;
+  allowlist: string[];
+  denylist: string[];
+  disableDefaultDenylist?: boolean;
+}
+
+export interface DomainEvaluation {
+  allowed: boolean;
+  url: string;
+  hostname: string;
+  reason?: string;
+  matchedRule?: string;
+  tier: "default-deny" | "user-deny" | "allowlist" | "scheme-deny" | "metadata-deny" | "default-allow";
+}
+
+export interface SanitizedContentResult {
+  wrappedText: string;
+  sanitizedText: string;
+  origin: string;
+  injectionWarnings: string[];
+  removedHiddenChars: number;
+  truncated: boolean;
+}
 
 export interface CdpVersionInfo {
   Browser: string;
@@ -30,10 +62,12 @@ export interface BrowserDiscoveryResult {
 
 export interface UserPreferences {
   preferredChannel: BrowserPreferenceChannel;
+  profileMode?: BrowserProfileMode;
   preferredProfile?: string;
   cdpUrl?: string;
   downloadDir?: string;
   autoLaunch?: boolean;
+  security?: SecurityPolicyConfig;
   updatedAt?: string;
 }
 
@@ -110,6 +144,7 @@ export interface ServerConfig {
   host: string;
   downloadDir: string;
   autoLaunch: boolean;
+  profileMode?: BrowserProfileMode;
   browserChannel?: BrowserChannel;
   browserChannelExplicit?: boolean;
   browserPath?: string;
@@ -117,4 +152,5 @@ export interface ServerConfig {
   profileDirectory?: string;
   connectTimeoutMs: number;
   preferencesPath?: string;
+  security?: Partial<SecurityPolicyConfig>;
 }

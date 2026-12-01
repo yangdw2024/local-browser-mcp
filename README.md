@@ -6,103 +6,123 @@
 [![npm version](https://img.shields.io/npm/v/local-browser-mcp.svg)](https://www.npmjs.com/package/local-browser-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Zero-terminal, one-click MCP server & native DeepSeek Harness (DSH) bundle** that connects your AI agents — **DeepSeek Harness (DSH), OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor** — directly to your **real local Chrome, Edge, or Brave browser** over CDP.
+**Least-privilege MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI agents (**DeepSeek Harness, OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor**) to a local Chrome, Edge, or Brave browser over CDP — designed for **local assistance on sessions you have already legitimately logged into and authorized** (such as university library portals, WebVPN, and academic publishers).
 
-Auto-discovers installed browsers and user profiles, lets you switch browsers/accounts visually in **DSH Settings → Local browser** or the **Web Setup Wizard**, connects directly to your running Chrome/Edge 136+ window via `inspect/#remote-debugging`, bypasses **Cloudflare 403** on RSC/Wiley/ACS/Elsevier/Springer, and downloads **PDF & Supporting Information (SI)** files using your real institutional session.
+![Demo](./docs/demo.gif)
+
+---
+
+## Least-Privilege Security Model (Default-On)
+
+Connecting an AI agent to an authenticated browser is high-sensitivity. `local-browser-mcp` ships with **hard security guardrails enabled by default** so engineers can run it safely on daily workstations:
+
+1. **Isolated Research Browser Profile (Recommended Default)**
+   - Run `npx local-browser-mcp launch --research` (or click **Launch research window** in DSH Settings / Web Setup Wizard).
+   - Opens a physically separated profile at `~/.local-browser-mcp/profiles/research-<channel>` — completely isolated from your personal banking, password manager, and webmail cookies. Log in only to your academic/institutional portals inside this profile.
+2. **Default High-Risk Domain Denylist & Academic Allowlist**
+   - **Standard mode (default)** automatically blocks access to banking/payment portals, password managers (1Password, Bitwarden, LastPass, etc.), webmail (`mail.google.com`, `outlook.*`, etc.), cloud consoles (AWS, Azure, GCP, Cloudflare), sensitive security/OAuth endpoints (`github.com/settings*`, `*/oauth/authorize*`), `file://`, `chrome://`, and cloud metadata IPs (`169.254.169.254`). Even if a sensitive tab is open in your browser, MCP read/write/screenshot tools refuse to touch it.
+   - **Research Strict mode** (`--security-mode research-strict` or `local-browser-mcp security --mode research-strict`) enforces an **allowlist-only** policy pre-populated with 30+ academic publishers (`*.sciencedirect.com`, `*.acs.org`, `*.wiley.com`, `*.rsc.org`, `*.springer.com`, `*.nature.com`, `*.arxiv.org`, etc.) plus your custom campus/WebVPN domains.
+3. **Operation Privilege Tiering & Cross-Origin Write Guard**
+   - Tools are tiered into `read`, `navigate`, and `write`.
+   - `browser_evaluate` (arbitrary JS execution) is **disabled by default** (`allowEvaluate: false`).
+   - `writePolicy` defaults to `confirm-cross-origin`: cross-origin writes (`browser_click`, `browser_type`, `browser_press`, `browser_download`) are blocked unless explicitly confirmed (`confirm_write: true`). You can also lock the session to `read-only`.
+4. **Indirect Prompt-Injection Defense**
+   - Hidden DOM text (`opacity: 0`, `font-size: 0/1px`, offscreen, `aria-hidden`), invisible Unicode/bidi override characters, and spoofed boundary tags are stripped before returning text or snapshots to the LLM.
+   - All extracted page content is wrapped in explicit untrusted-data boundaries (`<<<UNTRUSTED_WEB_CONTENT origin="..." trust="untrusted-external-data">>>`).
+5. **Human-in-the-Loop Policy**
+   - `local-browser-mcp` **never bypasses or cracks CAPTCHAs or anti-bot protections**. If an authorized site presents an interactive human check or SSO login, `browser_wait_for_human` brings the tab forward so **you** complete it manually.
+
+---
+
+## Quick Start
+
+### Option 1: Isolated Research Profile (Recommended)
+```bash
+# 1. Launch an isolated Research Browser Profile (no daily cookies/passwords)
+npx -y local-browser-mcp launch --research
+
+# 2. Log into your university library / WebVPN / publisher inside that window
+
+# 3. Auto-configure your AI agents (Codex, Antigravity, Trae, Claude, Cursor)
+npx -y local-browser-mcp install
+```
+
+### Option 2: Visual One-Click Setup Wizard
+- **Windows**: Download [`一键安装配置.cmd`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
+- **macOS**: Download [`install-macos.command`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
+- **CLI**: `npx -y local-browser-mcp ui`
+
+### Option 3: DeepSeek Harness (DSH) Native Bundle
+1. Tell DSH in chat: **"Install plugin `local-browser-mcp`"** (or install from Plugin Manager).
+2. Open **Settings → Local browser** inside DSH to:
+   - Auto-discover installed **Chrome / Edge / Brave** browsers and profiles
+   - Launch an isolated **Research window**
+   - Switch active browser, security mode (`Standard` / `Research Strict`), write guard (`Confirm cross-origin` / `Read-only`), and `browser_evaluate` toggle live without restarting DSH.
+
+---
+
+## Architecture & Ecosystem Boundary
 
 ![Architecture](./docs/preview.svg)
 
----
-
-## Easiest Setup (No Manual Config Editing!)
-
-### Option 1: DeepSeek Harness (DSH) — Native Bundle + Built-in Settings Page
-1. Tell DSH in chat: **"Install plugin `local-browser-mcp`"** (or install `local-browser-mcp` in Plugin Manager).
-2. Open **Settings → Local browser** (or **Plugins → Local browser bridge**) inside DSH to view all auto-discovered browsers (`Chrome` / `Edge` / `Brave`), see detected profiles/accounts, switch your active browser anytime without restarting, or launch a dedicated persistent window.
-
-### Option 2: Visual One-Click Setup Wizard (All Other Agents)
-- **Windows**: Download [`一键安装配置.cmd`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
-- **macOS**: Download [`install-macos.command`](https://github.com/yangdw2024/local-browser-mcp/releases/latest) and **double-click** it.
-- **Or run one command**:
-  ```bash
-  npx -y local-browser-mcp ui
-  ```
-
-In the visual wizard page:
-1. Pick any auto-discovered browser (`Auto` / `Chrome` / `Edge` / `Brave`) & account, or click **Launch Dedicated Window** (or enable `chrome://inspect/#remote-debugging` / `edge://inspect/#remote-debugging` in your everyday browser).
-2. Click **"One-Click Enable Selected"** — automatically detects Codex, Antigravity, Trae / Trae CN (Doubao IDE), Claude, and Cursor, creates timestamped backups, and writes safe MCP configs.
-
-### Option 3: One-Line Auto-Install
-```bash
-npx -y local-browser-mcp install
-# Remove later:
-npx -y local-browser-mcp uninstall
-```
+`local-browser-mcp` operates strictly at the **Chromium CDP browser layer** (`127.0.0.1` loopback only):
+- Use `local-browser-mcp` when an AI agent needs to read or download from web portals where **you already hold legitimate access** (institutional subscriptions, authenticated web apps, PDF/Supporting Information retrieval).
+- It does **not** control non-browser native desktop apps (use a dedicated desktop automation MCP for those) and does **not** run headless CAPTCHA-solving scripts.
 
 ---
 
-## Why `local-browser-mcp`?
+## Available MCP Tools (20)
 
-| Feature | Headless / `web_fetch` | `local-browser-mcp` |
+| Tier | Tool | Description |
 |---|---|---|
-| Cloudflare 403 / TLS fingerprint | Blocked immediately | Uses your real Chrome / Edge / Brave binary & TLS stack |
-| Campus VPN / Institutional SSO / Cookies | No login state | Connects directly to your everyday Chrome/Edge (`inspect/#remote-debugging`) or persistent profile |
-| Auto-discovery & switching | Fixed to one browser | Auto-discovers Chrome, Edge, Brave & all user profiles; switch live with `browser_select` or DSH Settings |
-| Cloudflare Turnstile / CAPTCHA | Stuck forever | Auto-detects EN/ZH challenge pages + `browser_wait_for_human` resumes automatically once clicked |
-| Downloading PDFs / SI behind auth | Fails with 403 / login page | `browser_download` uses authenticated in-page `fetch()` + native CDP download fallback |
-| Multi-agent compatibility | Locked to one app | Native DSH bundle + standard MCP (`stdio` & `Streamable HTTP`) for Codex, Antigravity, Doubao/Trae, Claude, Cursor |
-| Heavy browser downloads (300 MB+) | Downloads separate Chromium | Zero browser binaries downloaded — uses the Chrome/Edge you already have |
+| Read | `browser_status` | Connection status, active preference, profile mode, security policy summary, open tabs |
+| Read | `browser_discover` | Auto-discover installed browsers (`Chrome`/`Edge`/`Brave`), live debugging status, and profiles |
+| Read | `browser_tabs` | List open tabs (tabs on restricted domains are redacted & marked `blocked_by_policy`) |
+| Read | `browser_snapshot` | Sanitized numbered DOM snapshot (`ref` IDs + boxes; skips hidden/invisible injection nodes) |
+| Read | `browser_extract_text` | Extract visible text wrapped in `<<<UNTRUSTED_WEB_CONTENT>>>` boundary markers |
+| Read | `browser_extract_links` | Categorized academic PDF / Supporting Information (SI) / dataset / DOI link scanner |
+| Read | `browser_screenshot` | Capture viewport or clipped region as PNG/JPEG image |
+| Read | `browser_console` | Read captured console logs & uncaught exceptions |
+| Read | `browser_network` | Inspect recent network requests (status, MIME type, URLs) |
+| Navigate | `browser_navigate` | Navigate within allowed domains (checks both target URL and post-redirect URL) |
+| Navigate | `browser_wait_for_human` | Focus tab and wait for human completion of interactive SSO / human checks |
+| Navigate | `browser_select` | Switch preferred browser channel (`auto`/`chrome`/`edge`/`brave`), `profile_mode`, and profile |
+| Navigate | `browser_launch_research` | Launch an isolated Research Browser Profile separated from everyday personal cookies |
+| Navigate | `browser_close_tab` | Close a specific tab or active tab |
+| Write | `browser_click` | Click element (`ref` / `selector` / `x,y`), guarded by cross-origin write policy |
+| Write | `browser_type` | Insert text into target element, guarded by cross-origin write policy |
+| Write | `browser_press` | Press a keyboard key, guarded by cross-origin write policy |
+| Write | `browser_scroll` | Scroll page with mouse-wheel events |
+| Write | `browser_download` | Authenticated download (in-page `fetch()` + native CDP fallback), policy-checked |
+| High-Risk Write | `browser_evaluate` | Execute JS in page context (**disabled by default**; requires `security.allowEvaluate=true`) |
 
 ---
 
-## Available MCP Tools (19)
+## Troubleshooting & Chrome/Edge 136+ Diagnostics
 
-| Tool | Description |
-|---|---|
-| `browser_status` | Check CDP connection, active preference, browser version, open tabs, and detected browsers |
-| `browser_discover` | Auto-discover installed browsers (`Chrome`/`Edge`/`Brave`), live debugging status, and all user profiles |
-| `browser_select` | Switch preferred browser (`auto` \| `chrome` \| `edge` \| `brave` \| `chromium`) & profile immediately |
-| `browser_tabs` | List open page tabs (`tab_id`, `title`, `url`) |
-| `browser_navigate` | Navigate to a URL (optionally in a new tab) and auto-detect Cloudflare / CAPTCHA challenges |
-| `browser_snapshot` | Compact numbered DOM snapshot of visible & interactive elements with `ref` IDs and bounding boxes |
-| `browser_extract_text` | Extract clean visible text from the page or a CSS selector |
-| `browser_extract_links` | Scan the current page for PDF, Supporting Information (SI), dataset, and DOI links |
-| `browser_click` | Click by `ref`, CSS `selector`, or viewport `x`/`y` |
-| `browser_type` | Insert text into focused element or target (`ref` / `selector` / `x,y`) |
-| `browser_press` | Press a keyboard key (`Enter`, `Tab`, `Escape`, arrows, etc.) |
-| `browser_scroll` | Scroll page with real mouse-wheel events |
-| `browser_screenshot` | Capture viewport or clipped region as PNG/JPEG image |
-| `browser_download` | **Authenticated file download** inside the real browser session (with native CDP download fallback) |
-| `browser_wait_for_human` | Focuses the tab and waits for you to click a Cloudflare Turnstile / CAPTCHA / SSO login, resuming automatically |
-| `browser_evaluate` | Run async JavaScript in the page context and return JSON result |
-| `browser_console` | Read captured console logs & uncaught exceptions |
-| `browser_network` | Inspect recent network requests (status, MIME type, URLs) |
-| `browser_close_tab` | Close a specific tab or active tab |
+Chrome, Edge, and Brave **136+** block `--remote-debugging-port` against the default User Data directory for security.
 
----
-
-<details>
-<summary><b>Advanced: CLI Reference & Manual Configuration</b></summary>
-
+Run `doctor` anytime to inspect detected browsers, stale `DevToolsActivePort` files, active security policy, and configured agents:
 ```bash
-local-browser-mcp ui        [--port 0] [--cdp-url http://127.0.0.1:9222]
-local-browser-mcp select    [--channel auto|chrome|edge|brave] [--profile-dir "Profile 18"] [--download-dir <dir>]
-local-browser-mcp install   [--clients codex,cursor] [--all] [--dry-run]
-local-browser-mcp uninstall [--clients codex,cursor] [--dry-run]
-local-browser-mcp launch    [--channel chrome|edge|brave] [--port 9222]
-local-browser-mcp doctor    [--cdp-url http://127.0.0.1:9222]
-local-browser-mcp serve     [--cdp-url <url>] [--auto-launch] [--channel <name>] [--download-dir <dir>] [--http --port 3845]
-local-browser-mcp setup     [--client dsh|codex|antigravity|doubao|trae|claude-code|claude-desktop|cursor|all]
+npx local-browser-mcp doctor
 ```
 
-</details>
+Configure security policies via CLI (stored in `~/.local-browser-mcp/config.json`):
+```bash
+# Lock to academic allowlist + read-only or cross-origin confirmation
+npx local-browser-mcp security --mode research-strict --write-policy confirm-cross-origin --allow-evaluate false
+
+# Add your university domain / WebVPN to the allowlist
+npx local-browser-mcp security --mode research-strict --allow "*.wiley.com,*.acs.org,*.sciencedirect.com,*.arxiv.org,*.edu"
+```
 
 ---
 
-## Security Note
+## Known Limitations
 
-- Both the visual wizard and CDP bind strictly to `127.0.0.1` (localhost only). The wizard enforces per-session CSRF tokens and Host header checks; DSH Host routes enforce loopback/`dsh-app://` origin validation.
-- Preferences are stored locally at `~/.local-browser-mcp/config.json`.
+- Requires a local Chromium-based browser (Chrome, Edge, Brave, or Chromium) installed on the host.
+- When attaching directly to an everyday Chrome/Edge 136+ window via `chrome://inspect/#remote-debugging`, Chrome intentionally keeps that permission scoped to the current browser run; if the browser restarts, either use the persistent **Research Profile** (`launch --research`) or re-check remote debugging.
+- `browser_download` via in-page `fetch()` requires readable response size in memory; cross-origin CDN links automatically fall back to native CDP downloads.
 
 ---
 

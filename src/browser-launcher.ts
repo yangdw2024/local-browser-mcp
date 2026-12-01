@@ -8,6 +8,7 @@ import type {
   BrowserChannel,
   BrowserDiscoveryResult,
   BrowserPreferenceChannel,
+  BrowserProfileMode,
   CdpVersionInfo,
   UserPreferences,
 } from "./types.js";
@@ -149,6 +150,20 @@ export function getManagedProfileDir(channel: string = "chrome"): string {
   return path.join(os.homedir(), ".local-browser-mcp", "profiles", channel);
 }
 
+export function getResearchProfileDir(channel: string = "chrome"): string {
+  return path.join(os.homedir(), ".local-browser-mcp", "profiles", `research-${channel}`);
+}
+
+export function getProfileDirForMode(
+  channel: BrowserChannel,
+  mode: BrowserProfileMode = "research",
+  defaultUserDataDir?: string
+): string {
+  if (mode === "research") return getResearchProfileDir(channel);
+  if (mode === "attach" && defaultUserDataDir) return defaultUserDataDir;
+  return getManagedProfileDir(channel);
+}
+
 export interface DevToolsActivePortInfo {
   port: number;
   wsPath: string;
@@ -210,17 +225,18 @@ export function discoverDevToolsActivePort(
     }
   }
 
-  // Also check managed profile directories
+  // Also check research and managed profile directories
   for (const b of ordered) {
-    const managedDir = getManagedProfileDir(b.channel);
-    const info = readDevToolsActivePort(managedDir);
-    if (info) {
-      return {
-        ...info,
-        userDataDir: managedDir,
-        browserName: b.name,
-        channel: b.channel,
-      };
+    for (const dir of [getResearchProfileDir(b.channel), getManagedProfileDir(b.channel)]) {
+      const info = readDevToolsActivePort(dir);
+      if (info) {
+        return {
+          ...info,
+          userDataDir: dir,
+          browserName: b.name,
+          channel: b.channel,
+        };
+      }
     }
   }
 
@@ -326,9 +342,11 @@ export interface BrowserEcosystemEntry {
   executablePath: string;
   defaultUserDataDir: string;
   managedProfileDir: string;
+  researchProfileDir: string;
   inspectUrl: string;
-  defaultActivePort: { port: number; wsUrl: string; live: boolean } | null;
-  managedActivePort: { port: number; wsUrl: string; live: boolean } | null;
+  defaultActivePort: { port: number; wsUrl: string; live: boolean; stale?: boolean } | null;
+  managedActivePort: { port: number; wsUrl: string; live: boolean; stale?: boolean } | null;
+  researchActivePort: { port: number; wsUrl: string; live: boolean; stale?: boolean } | null;
   profiles: BrowserProfileSummary[];
 }
 
@@ -336,6 +354,7 @@ export interface BrowserEcosystemReport {
   preferences: UserPreferences;
   httpCdp: { url: string; reachable: boolean; browser?: string } | null;
   browsers: BrowserEcosystemEntry[];
+  diagnostics: string[];
 }
 
 export async function discoverBrowserEcosystem(
@@ -346,15 +365,31 @@ export async function discoverBrowserEcosystem(
   const browsers = discoverBrowsers();
   const allProfiles = discoverBrowserProfiles();
   const httpInfo = await probeCdpEndpoint(cdpUrl, 1200);
+  const diagnostics: string[] = [];
 
   const entries: BrowserEcosystemEntry[] = [];
   for (const b of browsers) {
     const defPort = readDevToolsActivePort(b.defaultUserDataDir);
     const mgdDir = getManagedProfileDir(b.channel);
     const mgdPort = readDevToolsActivePort(mgdDir);
+    const resDir = getResearchProfileDir(b.channel);
+    const resPort = readDevToolsActivePort(resDir);
 
     const defLive = defPort ? await isTcpPortOpen(defPort.port) : false;
     const mgdLive = mgdPort ? await isTcpPortOpen(mgdPort.port) : false;
+    const resLive = resPort ? await isTcpPortOpen(resPort.port) : false;
+
+    if (defPort && !defLive) {
+      diagnostics.push(
+        `Stale DevToolsActivePort found in ${b.name} default profile (port ${defPort.port} is closed). ` +
+          `If Chrome/Edge 136+ restarted, re-enable ${inspectUrlForChannel(b.channel)} or use the isolated Research Profile.`
+      );
+    }
+    if (resPort && !resLive) {
+      diagnostics.push(
+        `Research Profile for ${b.name} is initialized at ${resDir} (currently closed; run \`local-browser-mcp launch --research --channel ${b.channel}\` to reopen).`
+      );
+    }
 
     entries.push({
       channel: b.channel,
@@ -362,11 +397,19 @@ export async function discoverBrowserEcosystem(
       executablePath: b.executablePath,
       defaultUserDataDir: b.defaultUserDataDir,
       managedProfileDir: mgdDir,
+      researchProfileDir: resDir,
       inspectUrl: inspectUrlForChannel(b.channel),
-      defaultActivePort: defPort ? { port: defPort.port, wsUrl: defPort.wsUrl, live: defLive } : null,
-      managedActivePort: mgdPort ? { port: mgdPort.port, wsUrl: mgdPort.wsUrl, live: mgdLive } : null,
+      defaultActivePort: defPort ? { port: defPort.port, wsUrl: defPort.wsUrl, live: defLive, stale: !defLive } : null,
+      managedActivePort: mgdPort ? { port: mgdPort.port, wsUrl: mgdPort.wsUrl, live: mgdLive, stale: !mgdLive } : null,
+      researchActivePort: resPort ? { port: resPort.port, wsUrl: resPort.wsUrl, live: resLive, stale: !resLive } : null,
       profiles: allProfiles.filter((p) => p.channel === b.channel),
     });
+  }
+
+  if (browsers.length === 0) {
+    diagnostics.push(
+      "No Chromium-based browser (Chrome/Edge/Brave/Chromium) found in standard locations. Pass --browser-path <exe>."
+    );
   }
 
   return {
@@ -377,6 +420,7 @@ export async function discoverBrowserEcosystem(
       browser: httpInfo?.Browser,
     },
     browsers: entries,
+    diagnostics,
   };
 }
 
@@ -386,16 +430,27 @@ export interface ResolvedBrowserEndpoint {
   browserHint?: string;
   channel?: BrowserChannel;
   userDataDir?: string;
+  profileMode?: BrowserProfileMode;
 }
 
-export async function resolveBrowserEndpoint(
+export async function resolveBrowserEndpoints(
   cdpUrl: string,
   preferredChannel?: BrowserPreferenceChannel,
-  timeoutMs: number = 2000
-): Promise<ResolvedBrowserEndpoint | null> {
+  timeoutMs: number = 2000,
+  options: { strictResearchIsolation?: boolean } = {}
+): Promise<ResolvedBrowserEndpoint[]> {
   if (/^wss?:\/\//i.test(cdpUrl)) {
-    return { wsUrl: cdpUrl, source: "ws-url" };
+    return [{ wsUrl: cdpUrl, source: "ws-url" }];
   }
+
+  const candidates: ResolvedBrowserEndpoint[] = [];
+  const seenWs = new Set<string>();
+  const pushUnique = (ep: ResolvedBrowserEndpoint) => {
+    if (!seenWs.has(ep.wsUrl)) {
+      seenWs.add(ep.wsUrl);
+      candidates.push(ep);
+    }
+  };
 
   const browsers = discoverBrowsers();
   const specificChannel =
@@ -405,48 +460,100 @@ export async function resolveBrowserEndpoint(
     ? browsers.filter((b) => b.channel === specificChannel)
     : browsers;
 
-  // 1. Check live DevToolsActivePort in the preferred browser(s) default User Data
+  // 1. Live DevToolsActivePort in isolated Research Profile(s) first (least-privilege preferred)
   for (const b of ordered) {
-    const info = readDevToolsActivePort(b.defaultUserDataDir);
+    const resDir = getResearchProfileDir(b.channel);
+    const info = readDevToolsActivePort(resDir);
     if (info && (await isTcpPortOpen(info.port))) {
-      return {
+      pushUnique({
         wsUrl: info.wsUrl,
         source: "devtools-active-port",
         browserHint: b.name,
         channel: b.channel,
-        userDataDir: b.defaultUserDataDir,
-      };
+        userDataDir: resDir,
+        profileMode: "research",
+      });
     }
   }
 
-  // 2. Check live DevToolsActivePort in managed profile(s)
-  for (const b of ordered) {
-    const mgd = getManagedProfileDir(b.channel);
-    const info = readDevToolsActivePort(mgd);
-    if (info && (await isTcpPortOpen(info.port))) {
-      return {
-        wsUrl: info.wsUrl,
-        source: "devtools-active-port",
-        browserHint: b.name,
-        channel: b.channel,
-        userDataDir: mgd,
-      };
+  // 2. Live DevToolsActivePort in managed profile(s)
+  if (!options.strictResearchIsolation) {
+    for (const b of ordered) {
+      const mgd = getManagedProfileDir(b.channel);
+      const info = readDevToolsActivePort(mgd);
+      if (info && (await isTcpPortOpen(info.port))) {
+        pushUnique({
+          wsUrl: info.wsUrl,
+          source: "devtools-active-port",
+          browserHint: b.name,
+          channel: b.channel,
+          userDataDir: mgd,
+          profileMode: "managed",
+        });
+      }
     }
   }
 
-  // 3. Check traditional HTTP /json/version endpoint (respecting explicit channel preference when set)
+  // 3. Traditional HTTP /json/version endpoint (e.g. --remote-debugging-port=9222)
   const httpInfo = await probeCdpEndpoint(cdpUrl, timeoutMs);
   if (httpInfo?.webSocketDebuggerUrl) {
     if (!specificChannel || browserMatchesChannel(httpInfo.Browser, specificChannel)) {
-      return {
+      pushUnique({
         wsUrl: httpInfo.webSocketDebuggerUrl,
         source: "http-cdp",
         browserHint: httpInfo.Browser,
-      };
+      });
     }
   }
 
-  return null;
+  // 4. Live DevToolsActivePort in default User Data (Chrome/Edge 136+ inspect/#remote-debugging)
+  if (!options.strictResearchIsolation) {
+    for (const b of ordered) {
+      const info = readDevToolsActivePort(b.defaultUserDataDir);
+      if (info && (await isTcpPortOpen(info.port))) {
+        pushUnique({
+          wsUrl: info.wsUrl,
+          source: "devtools-active-port",
+          browserHint: b.name,
+          channel: b.channel,
+          userDataDir: b.defaultUserDataDir,
+          profileMode: "attach",
+        });
+      }
+    }
+  }
+
+  return candidates;
+}
+
+export async function resolveBrowserEndpoint(
+  cdpUrl: string,
+  preferredChannel?: BrowserPreferenceChannel,
+  timeoutMs: number = 2000,
+  options: { strictResearchIsolation?: boolean } = {}
+): Promise<ResolvedBrowserEndpoint | null> {
+  const list = await resolveBrowserEndpoints(cdpUrl, preferredChannel, timeoutMs, options);
+  return list[0] ?? null;
+}
+
+export function buildRecoveryGuidance(
+  cdpUrl: string,
+  preferredChannel?: BrowserPreferenceChannel
+): string {
+  const browsers = discoverBrowsers();
+  const targetChannel =
+    preferredChannel && preferredChannel !== "auto"
+      ? preferredChannel
+      : browsers[0]?.channel ?? "chrome";
+  const inspectUrl = inspectUrlForChannel(targetChannel);
+  return [
+    `Cannot reach local browser CDP endpoint (${cdpUrl} or DevToolsActivePort).`,
+    `Chrome/Edge/Brave 136+ blocks --remote-debugging-port on the default profile for security.`,
+    `Choose one of these recovery options:`,
+    `  1) Recommended (Isolated Research Profile): run \`npx local-browser-mcp launch --research --channel ${targetChannel}\` (or pass --auto-launch).`,
+    `  2) Everyday Browser Direct Attach: open \`${inspectUrl}\` in your running ${targetChannel} window and enable "Allow remote debugging".`,
+    `  3) Run \`npx local-browser-mcp doctor\` to inspect detected browsers, stale DevToolsActivePort files, and security policy.`,
+  ].join("\n");
 }
 
 export interface LaunchBrowserOptions {
@@ -455,6 +562,7 @@ export interface LaunchBrowserOptions {
   browserPath?: string;
   userDataDir?: string;
   profileDirectory?: string;
+  profileMode?: BrowserProfileMode;
   useDefaultProfile?: boolean;
   startUrl?: string;
   waitTimeoutMs?: number;
@@ -539,14 +647,16 @@ export async function launchLocalBrowser(
   }
 
   // Note: Chrome 136+ refuses --remote-debugging-port on the default User Data dir
-  // unless a non-default --user-data-dir is supplied. We default to a dedicated persistent
-  // profile under ~/.local-browser-mcp/profiles/<channel> so cookies/logins persist across
-  // runs AND never collide with Chrome's security restriction or lock existing windows.
+  // unless a non-default --user-data-dir is supplied. By default we use the isolated
+  // Research Profile (~/.local-browser-mcp/profiles/research-<channel>) so cookies/logins
+  // are physically isolated from daily personal banking/email sessions.
+  const effectiveMode: BrowserProfileMode = opts.useDefaultProfile
+    ? "attach"
+    : opts.profileMode ?? "research";
+
   const userDataDir = opts.userDataDir
     ? path.resolve(opts.userDataDir)
-    : opts.useDefaultProfile
-      ? chosen.defaultUserDataDir
-      : getManagedProfileDir(chosen.channel);
+    : getProfileDirForMode(chosen.channel, effectiveMode, chosen.defaultUserDataDir);
 
   fs.mkdirSync(userDataDir, { recursive: true });
 

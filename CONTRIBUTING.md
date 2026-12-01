@@ -14,10 +14,11 @@ npm test
 
 ## Project Structure
 
-- `src/browser-launcher.ts` — Cross-platform Chrome/Edge/Brave/Chromium binary, `DevToolsActivePort`, and profile discovery + browser launcher.
+- `src/browser-launcher.ts` — Cross-platform Chrome/Edge/Brave/Chromium binary, `DevToolsActivePort`, Research Profile, and profile discovery + browser launcher.
+- `src/security.ts` — Least-privilege domain allowlist/denylist engine, write-operation & cross-origin guards, and indirect prompt-injection sanitization.
 - `src/preferences.ts` — Shared persistent configuration (`~/.local-browser-mcp/config.json`).
 - `src/cdp-client.ts` — Browser-level CDP multiplexer, DOM snapshot, interactive actions, link extractor, and authenticated `fetch` + native CDP download fallback.
-- `src/mcp-server.ts` — 19 MCP tools registered via `@modelcontextprotocol/sdk`.
+- `src/mcp-server.ts` — 20 MCP tools registered via `@modelcontextprotocol/sdk`.
 - `src/transports.ts` — `stdio` and `Streamable HTTP` MCP server transports.
 - `src/auto-installer.ts` — Safe backup-first config merger for Codex, Antigravity, Trae / Trae CN, Claude, and Cursor.
 - `src/gui-wizard.ts` — Localhost Web Setup Wizard (`127.0.0.1`) with CSRF protection.

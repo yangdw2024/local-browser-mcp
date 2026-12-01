@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import {
+  buildRecoveryGuidance,
   discoverBrowserEcosystem,
   launchLocalBrowser,
   resolveBrowserEndpoint,
 } from "./browser-launcher.js";
-import { normalizeChannel, savePreferences } from "./preferences.js";
+import { loadPreferences, normalizeChannel, normalizeProfileMode, savePreferences } from "./preferences.js";
+import { getDefaultSecurityPolicy } from "./security.js";
 import { createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
@@ -16,7 +18,7 @@ import {
   type ManagedClientId,
 } from "./auto-installer.js";
 import { startGuiWizard } from "./gui-wizard.js";
-import type { ServerConfig } from "./types.js";
+import type { SecurityMode, ServerConfig, WritePolicy } from "./types.js";
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -58,33 +60,44 @@ USAGE:
 
 COMMANDS:
   ui          Open the visual one-click Web Setup Wizard in your browser (easiest!)
-  select      Choose preferred local browser (auto | chrome | edge | brave | chromium)
+  select      Choose preferred local browser & profile mode (research | managed | attach)
+  security    View or update least-privilege security policy (domain allowlist/denylist, writePolicy)
   install     Auto-detect installed AI agents and write MCP config (with automatic backups)
   uninstall   Remove local-browser-mcp from configured AI agents
-  launch      Launch your local Chrome/Edge/Brave with --remote-debugging-port enabled
-  doctor      Check detected browsers, CDP connectivity, and configured AI agents
+  launch      Launch an isolated Research Profile (or managed browser) with CDP enabled
+  doctor      Check detected browsers, Chrome/Edge 136+ CDP status, security policy, and clients
   serve       Start the MCP server (default command when omitted)
   setup       Print copy-paste MCP config snippets for all supported agents
 
 OPTIONS (select):
   --channel <name>          auto | chrome | edge | brave | chromium
+  --profile-mode <mode>     research (isolated, recommended) | managed | attach
   --profile-dir <name>      Optional browser profile directory (e.g. "Default", "Profile 18")
   --download-dir <dir>      Optional persistent default download directory
 
-OPTIONS (ui):
-  --port <num>              Wizard HTTP port (default: random free port)
-  --cdp-url <url>           CDP endpoint URL (default: http://127.0.0.1:9222)
-  --no-open                 Do not automatically open the browser
+OPTIONS (security):
+  --mode <mode>             standard | research-strict | custom
+  --write-policy <policy>   read-only | confirm-cross-origin | allow-allowlisted | unrestricted
+  --allow-evaluate <bool>   true | false (default: false)
+  --allow <domains>         Comma-separated allowlist domains (e.g. "*.wiley.com,*.acs.org")
+  --deny <domains>          Comma-separated denylist domains
 
-OPTIONS (install / uninstall):
-  --clients <a,b>           Comma-separated client IDs (codex,antigravity,trae,trae-cn,claude-desktop,claude-code,cursor)
-  --all                     Apply to all supported clients (not only detected ones)
-  --cdp-url <url>           Custom CDP URL to write into configs
-  --dry-run                 Preview changes without writing files
+OPTIONS (launch):
+  --port <num>              Remote debugging port (default: 9222)
+  --channel <name>          chrome | edge | brave | chromium
+  --research                Launch isolated Research Browser Profile (default)
+  --managed                 Launch general managed profile instead of research profile
+  --browser-path <path>     Explicit browser binary path
+  --user-data-dir <dir>     Custom user data dir
+  --use-default-profile     Attempt to use the browser's default profile (close browser first)
+  --url <url>               Initial URL to open
 
 OPTIONS (serve):
   --cdp-url <url>           CDP endpoint URL (default: http://127.0.0.1:9222)
-  --auto-launch             Automatically launch a local browser if CDP is not running
+  --auto-launch             Automatically launch isolated Research browser if CDP is not running
+  --research                Enforce strict Research Profile isolation
+  --security-mode <mode>    standard | research-strict | custom
+  --write-policy <policy>   read-only | confirm-cross-origin | allow-allowlisted | unrestricted
   --channel <name>          Browser channel: chrome | edge | brave | chromium
   --browser-path <path>     Explicit path to browser executable
   --user-data-dir <dir>     Persistent user data directory for auto-launch
@@ -93,14 +106,6 @@ OPTIONS (serve):
   --http                    Run Streamable HTTP MCP server instead of stdio
   --port <num>              HTTP listen port when --http is set (default: 3845)
   --host <addr>             HTTP listen host when --http is set (default: 127.0.0.1)
-
-OPTIONS (launch):
-  --port <num>              Remote debugging port (default: 9222)
-  --channel <name>          chrome | edge | brave | chromium
-  --browser-path <path>     Explicit browser binary path
-  --user-data-dir <dir>     Custom user data dir (default: ~/.local-browser-mcp/profiles/<channel>)
-  --use-default-profile     Attempt to use the browser's default profile (close browser first)
-  --url <url>               Initial URL to open
 
 EXAMPLES:
   local-browser-mcp ui
@@ -209,17 +214,55 @@ async function main(): Promise<void> {
 
   if (command === "select") {
     const channelRaw = typeof flags.channel === "string" ? flags.channel : positional[1];
-    if (!channelRaw) {
+    if (!channelRaw && typeof flags["profile-mode"] !== "string") {
       const ecosystem = await discoverBrowserEcosystem();
       console.log(JSON.stringify(ecosystem, null, 2));
       return;
     }
     const prefs = savePreferences({
-      preferredChannel: normalizeChannel(channelRaw),
+      ...(channelRaw ? { preferredChannel: normalizeChannel(channelRaw) } : {}),
+      ...(typeof flags["profile-mode"] === "string"
+        ? { profileMode: normalizeProfileMode(flags["profile-mode"]) }
+        : {}),
       ...(typeof flags["profile-dir"] === "string" ? { preferredProfile: flags["profile-dir"] } : {}),
       ...(typeof flags["download-dir"] === "string" ? { downloadDir: flags["download-dir"] } : {}),
     });
     console.log(JSON.stringify({ saved: true, preferences: prefs }, null, 2));
+    return;
+  }
+
+  if (command === "security") {
+    const current = loadPreferences();
+    const hasMut =
+      typeof flags.mode === "string" ||
+      typeof flags["write-policy"] === "string" ||
+      typeof flags["allow-evaluate"] === "string" ||
+      typeof flags.allow === "string" ||
+      typeof flags.deny === "string";
+
+    if (!hasMut) {
+      console.log(JSON.stringify({ security: current.security ?? getDefaultSecurityPolicy() }, null, 2));
+      return;
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (typeof flags.mode === "string") patch.mode = flags.mode as SecurityMode;
+    if (typeof flags["write-policy"] === "string") patch.writePolicy = flags["write-policy"] as WritePolicy;
+    if (typeof flags["allow-evaluate"] === "string") patch.allowEvaluate = flags["allow-evaluate"] === "true";
+    if (typeof flags.allow === "string") {
+      patch.allowlist = flags.allow
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (typeof flags.deny === "string") {
+      patch.denylist = flags.deny
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    const updated = savePreferences({ security: patch as never });
+    console.log(JSON.stringify({ saved: true, security: updated.security }, null, 2));
     return;
   }
 
@@ -237,15 +280,18 @@ async function main(): Promise<void> {
           cdpUrl,
           cdpReachable: Boolean(endpoint),
           preferences: ecosystem.preferences,
+          securityPolicy: ecosystem.preferences.security ?? getDefaultSecurityPolicy(),
           connectedBrowser: endpoint
             ? {
                 source: endpoint.source,
+                profileMode: endpoint.profileMode ?? ecosystem.preferences.profileMode ?? "research",
                 browserHint: endpoint.browserHint,
                 channel: endpoint.channel,
                 wsUrl: endpoint.wsUrl,
               }
             : null,
           detectedBrowsers: ecosystem.browsers,
+          diagnostics: ecosystem.diagnostics,
           clients: clients.map((c) => ({
             id: c.id,
             name: c.name,
@@ -255,7 +301,7 @@ async function main(): Promise<void> {
           })),
           nextStep: endpoint
             ? "Ready! Your local browser is reachable."
-            : "Open chrome://inspect/#remote-debugging (or edge://inspect/#remote-debugging) and enable remote debugging, or run `local-browser-mcp ui`.",
+            : buildRecoveryGuidance(cdpUrl, ecosystem.preferences.preferredChannel),
         },
         null,
         2
@@ -266,11 +312,17 @@ async function main(): Promise<void> {
 
   if (command === "launch") {
     const port = typeof flags.port === "string" ? Number(flags.port) : 9222;
+    const profileMode = flags["use-default-profile"]
+      ? "attach"
+      : flags.managed
+        ? "managed"
+        : "research";
     const result = await launchLocalBrowser({
       port,
       channel: typeof flags.channel === "string" ? (flags.channel as ServerConfig["browserChannel"]) : undefined,
       browserPath: typeof flags["browser-path"] === "string" ? flags["browser-path"] : undefined,
       userDataDir: typeof flags["user-data-dir"] === "string" ? flags["user-data-dir"] : undefined,
+      profileMode,
       profileDirectory: typeof flags["profile-dir"] === "string" ? flags["profile-dir"] : undefined,
       useDefaultProfile: Boolean(flags["use-default-profile"]),
       startUrl: typeof flags.url === "string" ? flags.url : undefined,
@@ -279,6 +331,7 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           status: "ready",
+          profileMode,
           cdpUrl: result.cdpUrl,
           executablePath: result.executablePath,
           userDataDir: result.userDataDir,
@@ -321,9 +374,18 @@ async function main(): Promise<void> {
   }
 
   if (command === "serve") {
+    const securityOverride: Partial<{ mode: SecurityMode; writePolicy: WritePolicy }> = {};
+    if (typeof flags["security-mode"] === "string") {
+      securityOverride.mode = flags["security-mode"] as SecurityMode;
+    }
+    if (typeof flags["write-policy"] === "string") {
+      securityOverride.writePolicy = flags["write-policy"] as WritePolicy;
+    }
+
     const config = createDefaultConfig({
       cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
       autoLaunch: flags["auto-launch"] === true ? true : undefined,
+      profileMode: flags.research === true ? "research" : undefined,
       browserChannel:
         typeof flags.channel === "string" ? (flags.channel as ServerConfig["browserChannel"]) : undefined,
       browserPath: typeof flags["browser-path"] === "string" ? flags["browser-path"] : undefined,
@@ -332,6 +394,7 @@ async function main(): Promise<void> {
       downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
       port: typeof flags.port === "string" ? Number(flags.port) : undefined,
       host: typeof flags.host === "string" ? flags.host : undefined,
+      security: Object.keys(securityOverride).length > 0 ? securityOverride : undefined,
     });
 
     if (flags.http) {

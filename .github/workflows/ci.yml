@@ -28,6 +28,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Syntax check DSH client module
+        run: node --check client/dsh-client.js
+
       - name: Build
         run: npm run build
 

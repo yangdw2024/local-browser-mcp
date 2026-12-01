@@ -183,8 +183,8 @@ function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
   <div class="card">
     <h2><span class="step-num">1</span>自动探索并选择你的本地浏览器</h2>
     <p class="sub">
-      <b>直连日常浏览器（推荐）</b>：在目标浏览器地址栏打开对应的 <code>inspect/#remote-debugging</code> 地址并勾选允许远程调试，即可直接复用该账号所有已登录网站与机构订阅。<br/>
-      <b>独立专属窗口</b>：也可以点「启动专属窗口」，打开一个永久保存 Cookie 的独立浏览器。
+      <b>隔离科研模式（默认推荐，Cookie 物理隔离）</b>：点击「启动科研隔离窗口」，只在该隔离窗口里登录高校图书馆/WebVPN/学术出版商，与你的日常网银、邮箱、密码库完全物理隔离。<br/>
+      <b>直连日常浏览器</b>：也可以在目标浏览器地址栏打开对应的 <code>inspect/#remote-debugging</code> 地址并勾选允许远程调试（默认已启用高危敏感域拦截保护）。
     </p>
     <div class="row">
       <div id="browser-status"><span class="pill warn">正在扫描本机浏览器与账号…</span></div>
@@ -275,13 +275,16 @@ function renderBrowsers(browsers, pref) {
   list.innerHTML = '';
   for (const b of browsers) {
     const selected = pref.preferredChannel === b.channel;
+    const liveResearch = Boolean(b.researchActivePort && b.researchActivePort.live);
     const liveDirect = Boolean(b.defaultActivePort && b.defaultActivePort.live);
     const liveManaged = Boolean(b.managedActivePort && b.managedActivePort.live);
-    const statusPill = liveDirect
-      ? '<span class="pill ok">日常窗口已直连</span>'
-      : liveManaged
-        ? '<span class="pill ok">专属窗口运行中</span>'
-        : '<span class="pill warn">未开启调试</span>';
+    const statusPill = liveResearch
+      ? '<span class="pill ok">科研隔离窗口运行中</span>'
+      : liveDirect
+        ? '<span class="pill ok">日常窗口已直连</span>'
+        : liveManaged
+          ? '<span class="pill ok">专属窗口运行中</span>'
+          : '<span class="pill warn">未开启调试</span>';
 
     const profilesHtml = (b.profiles || []).length
       ? '<div class="chips">' + b.profiles.map(p => {
@@ -303,7 +306,7 @@ function renderBrowsers(browsers, pref) {
       profilesHtml +
       '<div class="item-actions">' +
         '<button class="' + (selected ? 'btn-secondary' : 'btn-primary') + '" onclick="selectBrowser(\\'' + escapeHtml(b.channel) + '\\', \\'\\')">' + (selected ? '当前已选用' : '切换为此浏览器') + '</button>' +
-        '<button class="btn-secondary" onclick="launchBrowser(\\'' + escapeHtml(b.channel) + '\\')">启动专属窗口</button>' +
+        '<button class="btn-secondary" onclick="launchBrowser(\\'' + escapeHtml(b.channel) + '\\')">启动科研隔离窗口</button>' +
         '<button class="btn-secondary" onclick="copyText(\\'' + escapeHtml(b.inspectUrl) + '\\')">复制调试地址</button>' +
       '</div>';
     list.appendChild(div);
@@ -487,7 +490,7 @@ export async function startGuiWizard(opts: GuiWizardOptions = {}): Promise<GuiWi
             typeof body.channel === "string" && body.channel !== "auto"
               ? (body.channel as BrowserChannel)
               : undefined;
-          const launched = await launchLocalBrowser({ port, channel });
+          const launched = await launchLocalBrowser({ port, channel, profileMode: "research" });
           res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
           res.end(
             JSON.stringify({

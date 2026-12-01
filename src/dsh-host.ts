@@ -1,7 +1,7 @@
 import type http from "node:http";
 import { discoverBrowserEcosystem, launchLocalBrowser } from "./browser-launcher.js";
-import { normalizeChannel, savePreferences } from "./preferences.js";
-import type { BrowserChannel } from "./types.js";
+import { normalizeChannel, normalizeProfileMode, savePreferences } from "./preferences.js";
+import type { BrowserChannel, BrowserProfileMode, SecurityPolicyConfig } from "./types.js";
 
 export interface DshWebServerRoute {
   kind: "exact" | "prefix";
@@ -107,6 +107,9 @@ export function mountDshRoutes(
           if ("preferredChannel" in body) {
             patch.preferredChannel = normalizeChannel(body.preferredChannel);
           }
+          if ("profileMode" in body) {
+            patch.profileMode = normalizeProfileMode(body.profileMode);
+          }
           if ("preferredProfile" in body) {
             patch.preferredProfile =
               typeof body.preferredProfile === "string" ? body.preferredProfile : "";
@@ -116,6 +119,9 @@ export function mountDshRoutes(
           }
           if ("autoLaunch" in body && typeof body.autoLaunch === "boolean") {
             patch.autoLaunch = body.autoLaunch;
+          }
+          if ("security" in body && body.security && typeof body.security === "object" && !Array.isArray(body.security)) {
+            patch.security = body.security as Partial<SecurityPolicyConfig>;
           }
           const preferences = savePreferences(patch, opts.preferencesPath);
           const report = await discoverBrowserEcosystem(cdpUrl, opts.preferencesPath);
@@ -149,9 +155,14 @@ export function mountDshRoutes(
             typeof body.profileDirectory === "string" && body.profileDirectory.trim()
               ? body.profileDirectory.trim()
               : undefined;
+          const profileMode: BrowserProfileMode =
+            body.profileMode === "managed" || body.profileMode === "attach"
+              ? body.profileMode
+              : "research";
 
           const launched = await launchLocalBrowser({
             channel: channelRaw,
+            profileMode,
             profileDirectory,
           });
           const report = await discoverBrowserEcosystem(cdpUrl, opts.preferencesPath);

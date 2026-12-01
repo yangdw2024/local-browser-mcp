@@ -17,7 +17,11 @@ test("preferences load/save handles defaults, updates, and clearing", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-pref-"));
   const prefPath = path.join(tmpDir, "config.json");
   try {
-    assert.deepEqual(loadPreferences(prefPath), { preferredChannel: "auto" });
+    const initial = loadPreferences(prefPath);
+    assert.equal(initial.preferredChannel, "auto");
+    assert.equal(initial.profileMode, "research");
+    assert.equal(initial.security?.mode, "standard");
+    assert.equal(initial.security?.allowEvaluate, false);
 
     const saved = savePreferences(
       { preferredChannel: "edge", preferredProfile: "Profile 2", downloadDir: "D:\\Papers" },

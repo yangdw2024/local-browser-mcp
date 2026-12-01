@@ -5,3 +5,11 @@ dist/
 .DS_Store
 Thumbs.db
 .env
+.env.*
+!.env.example
+*cred*
+*token*
+*secret*
+*.key
+*.pem
+*.p12

@@ -20,8 +20,9 @@ window.__ModuleLoader__.load({
       select: 'Use this browser',
       liveDirect: 'Direct link active',
       liveManaged: 'Dedicated window running',
+      liveResearch: 'Research profile active',
       notDebugging: 'Debugging off',
-      launchBtn: 'Launch dedicated window',
+      launchBtn: 'Launch research window',
       launching: 'Launching…',
       copyInspect: 'Copy debug URL',
       copied: 'Copied!',
@@ -32,6 +33,18 @@ window.__ModuleLoader__.load({
       saveDir: 'Save',
       savedMsg: 'Saved! Next tool call will automatically switch to this browser.',
       directTip: 'Tip: To connect directly to your everyday browser window (keeping all logins & UBC/campus access), open {url} and check "Allow remote debugging".',
+      securityTitle: 'Security & Isolation (Least-Privilege)',
+      securityDesc: 'High-risk sites (banking, password managers, webmail, cloud consoles, OAuth/settings) are blocked by default. Use Research Profile for cookie isolation.',
+      modeLabel: 'Domain policy',
+      modeStandard: 'Standard (High-risk denylist)',
+      modeStrict: 'Research Strict (Academic allowlist only)',
+      writeLabel: 'Write operations',
+      writeCrossOrigin: 'Confirm cross-origin writes (Default)',
+      writeReadOnly: 'Read-only (Block click/type/download/eval)',
+      writeAllowlisted: 'Allow academic allowlist',
+      evalToggle: 'Allow browser_evaluate (arbitrary JS)',
+      evalOff: 'Disabled (Recommended)',
+      evalOn: 'Enabled',
       loadError: 'Could not reach host bridge: ',
     };
 
@@ -42,13 +55,14 @@ window.__ModuleLoader__.load({
       refresh: '重新扫描',
       refreshing: '扫描中…',
       autoTitle: '自动选择（推荐）',
-      autoDesc: '自动连接当前已开启远程调试的浏览器；若都未开启，则自动拉起本机首选浏览器。',
+      autoDesc: '自动连接当前已开启远程调试的浏览器；若都未开启，则自动拉起隔离的科研专属浏览器。',
       selected: '当前选用',
       select: '切换为此浏览器',
       liveDirect: '日常窗口已直连',
       liveManaged: '专属窗口运行中',
+      liveResearch: '科研隔离窗口运行中',
       notDebugging: '未开启调试',
-      launchBtn: '启动专属窗口',
+      launchBtn: '启动科研隔离窗口',
       launching: '启动中…',
       copyInspect: '复制调试页地址',
       copied: '已复制',
@@ -59,6 +73,18 @@ window.__ModuleLoader__.load({
       saveDir: '保存目录',
       savedMsg: '已保存！下一次调用浏览器工具将自动切换，无需重启 DSH。',
       directTip: '直连日常窗口提示：在浏览器地址栏打开 {url} 并勾选「允许远程调试」，即可不关窗口直接复用你所有的机构权限与 Cookie。',
+      securityTitle: '最小权限安全与隔离策略',
+      securityDesc: '默认拦截网银支付、密码管理器、邮箱、云控制台与 OAuth 授权页；推荐使用「科研隔离窗口」实现与日常 Cookie 的物理隔离。',
+      modeLabel: '域名策略',
+      modeStandard: '标准模式（默认拦截高危敏感域）',
+      modeStrict: '科研严格模式（仅放行学术白名单域）',
+      writeLabel: '写操作护栏',
+      writeCrossOrigin: '跨域写操作需确认（默认）',
+      writeReadOnly: '只读模式（禁止点击/填表/下载/JS）',
+      writeAllowlisted: '仅放行白名单写操作',
+      evalToggle: '允许 browser_evaluate（执行任意 JS）',
+      evalOff: '已禁用（推荐）',
+      evalOn: '已开启',
       loadError: '无法读取宿主浏览器状态：',
     };
 
@@ -354,6 +380,7 @@ window.__ModuleLoader__.load({
         };
 
         const prefs = (report && report.preferences) || { preferredChannel: 'auto' };
+        const sec = (prefs && prefs.security) || { mode: 'standard', writePolicy: 'confirm-cross-origin', allowEvaluate: false };
         const browsers = (report && report.browsers) || [];
         const compact = Boolean(props && props.compact);
 
@@ -420,6 +447,7 @@ window.__ModuleLoader__.load({
           // Auto-discovered browser cards
           browsers.map((b) => {
             const isSelected = prefs.preferredChannel === b.channel;
+            const liveResearch = Boolean(b.researchActivePort && b.researchActivePort.live);
             const liveDirect = Boolean(b.defaultActivePort && b.defaultActivePort.live);
             const liveManaged = Boolean(b.managedActivePort && b.managedActivePort.live);
             return h(
@@ -435,11 +463,13 @@ window.__ModuleLoader__.load({
                   'div',
                   { className: 'lbm-card-title-row' },
                   h('span', { className: 'lbm-card-name' }, b.name),
-                  liveDirect
-                    ? h('span', { className: 'lbm-badge lbm-badge-ok' }, t('liveDirect'))
-                    : liveManaged
-                      ? h('span', { className: 'lbm-badge lbm-badge-ok' }, t('liveManaged'))
-                      : h('span', { className: 'lbm-badge' }, t('notDebugging')),
+                  liveResearch
+                    ? h('span', { className: 'lbm-badge lbm-badge-ok' }, t('liveResearch'))
+                    : liveDirect
+                      ? h('span', { className: 'lbm-badge lbm-badge-ok' }, t('liveDirect'))
+                      : liveManaged
+                        ? h('span', { className: 'lbm-badge lbm-badge-ok' }, t('liveManaged'))
+                        : h('span', { className: 'lbm-badge' }, t('notDebugging')),
                   isSelected && h('span', { className: 'lbm-badge lbm-badge-selected' }, t('selected'))
                 ),
                 h(
@@ -510,6 +540,92 @@ window.__ModuleLoader__.load({
                 : h('div', { className: 'lbm-meta' }, t('noProfiles'))
             );
           }),
+
+          // Least-privilege security card
+          h(
+            'div',
+            { className: 'lbm-card' },
+            h('div', { className: 'lbm-card-name' }, t('securityTitle')),
+            h('div', { className: 'lbm-meta' }, t('securityDesc')),
+            h(
+              'div',
+              { className: 'lbm-actions' },
+              h('span', { className: 'lbm-meta' }, t('modeLabel') + ': '),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.mode === 'standard' ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { mode: 'standard' } }, 'sec-std'),
+                },
+                t('modeStandard')
+              ),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.mode === 'research-strict' ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { mode: 'research-strict' } }, 'sec-strict'),
+                },
+                t('modeStrict')
+              )
+            ),
+            h(
+              'div',
+              { className: 'lbm-actions' },
+              h('span', { className: 'lbm-meta' }, t('writeLabel') + ': '),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.writePolicy === 'confirm-cross-origin' ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { writePolicy: 'confirm-cross-origin' } }, 'wp-cco'),
+                },
+                t('writeCrossOrigin')
+              ),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.writePolicy === 'read-only' ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { writePolicy: 'read-only' } }, 'wp-ro'),
+                },
+                t('writeReadOnly')
+              ),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.writePolicy === 'allow-allowlisted' ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { writePolicy: 'allow-allowlisted' } }, 'wp-al'),
+                },
+                t('writeAllowlisted')
+              )
+            ),
+            h(
+              'div',
+              { className: 'lbm-actions' },
+              h('span', { className: 'lbm-meta' }, t('evalToggle') + ': '),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (!sec.allowEvaluate ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { allowEvaluate: false } }, 'eval-off'),
+                },
+                t('evalOff')
+              ),
+              h(
+                'button',
+                {
+                  className: 'lbm-chip ' + (sec.allowEvaluate ? 'lbm-chip-active' : ''),
+                  disabled: busyKey !== null,
+                  onClick: () => selectPreference({ security: { allowEvaluate: true } }, 'eval-on'),
+                },
+                t('evalOn')
+              )
+            )
+          ),
 
           // Default download directory card
           h(

@@ -1,7 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { BrowserPreferenceChannel, UserPreferences } from "./types.js";
+import { getDefaultSecurityPolicy } from "./security.js";
+import type {
+  BrowserPreferenceChannel,
+  BrowserProfileMode,
+  SecurityPolicyConfig,
+  UserPreferences,
+} from "./types.js";
 
 const VALID_CHANNELS = new Set<BrowserPreferenceChannel>([
   "auto",
@@ -10,6 +16,8 @@ const VALID_CHANNELS = new Set<BrowserPreferenceChannel>([
   "brave",
   "chromium",
 ]);
+
+const VALID_PROFILE_MODES = new Set<BrowserProfileMode>(["research", "managed", "attach"]);
 
 export function getDefaultPreferencesPath(): string {
   return path.join(os.homedir(), ".local-browser-mcp", "config.json");
@@ -22,18 +30,39 @@ export function normalizeChannel(value: unknown): BrowserPreferenceChannel {
   return "auto";
 }
 
+export function normalizeProfileMode(value: unknown): BrowserProfileMode {
+  if (typeof value === "string" && VALID_PROFILE_MODES.has(value as BrowserProfileMode)) {
+    return value as BrowserProfileMode;
+  }
+  return "research";
+}
+
 export function loadPreferences(filePath: string = getDefaultPreferencesPath()): UserPreferences {
   try {
     if (!fs.existsSync(filePath)) {
-      return { preferredChannel: "auto" };
+      return {
+        preferredChannel: "auto",
+        profileMode: "research",
+        security: getDefaultSecurityPolicy(),
+      };
     }
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { preferredChannel: "auto" };
+      return {
+        preferredChannel: "auto",
+        profileMode: "research",
+        security: getDefaultSecurityPolicy(),
+      };
     }
     const prefs: UserPreferences = {
       preferredChannel: normalizeChannel(parsed.preferredChannel),
+      profileMode: normalizeProfileMode(parsed.profileMode),
+      security: getDefaultSecurityPolicy(
+        parsed.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)
+          ? (parsed.security as Partial<SecurityPolicyConfig>)
+          : undefined
+      ),
     };
     if (typeof parsed.preferredProfile === "string" && parsed.preferredProfile.trim()) {
       prefs.preferredProfile = parsed.preferredProfile.trim();
@@ -52,7 +81,11 @@ export function loadPreferences(filePath: string = getDefaultPreferencesPath()):
     }
     return prefs;
   } catch {
-    return { preferredChannel: "auto" };
+    return {
+      preferredChannel: "auto",
+      profileMode: "research",
+      security: getDefaultSecurityPolicy(),
+    };
   }
 }
 
@@ -61,6 +94,10 @@ export function savePreferences(
   filePath: string = getDefaultPreferencesPath()
 ): UserPreferences {
   const current = loadPreferences(filePath);
+  const mergedSecurity = patch.security
+    ? getDefaultSecurityPolicy({ ...(current.security ?? {}), ...patch.security })
+    : current.security ?? getDefaultSecurityPolicy();
+
   const next: UserPreferences = {
     ...current,
     ...patch,
@@ -68,6 +105,11 @@ export function savePreferences(
       patch.preferredChannel !== undefined
         ? normalizeChannel(patch.preferredChannel)
         : current.preferredChannel,
+    profileMode:
+      patch.profileMode !== undefined
+        ? normalizeProfileMode(patch.profileMode)
+        : current.profileMode ?? "research",
+    security: mergedSecurity,
     updatedAt: new Date().toISOString(),
   };
 
