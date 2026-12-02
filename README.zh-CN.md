@@ -80,13 +80,23 @@ Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **�
     --cf-team-domain yourteam.cloudflareaccess.com \
     --cf-access-aud YOUR_APPLICATION_AUD
   ```
-- **方案 C：路径路由多 MCP 聚合网关（一条隧道 + 一套 OAuth 同时接管浏览器 / 桌面 / 本地 Agent）**：
+- **方案 C：控制权反转总控网关（网页版 / 手机 Gemini 直接驱动你本机干活与调度本地 Agent，一条隧道 + 一套 OAuth）**：
   ```bash
-  npx -y local-browser-mcp gateway init
-  # 编辑 ~/.local-browser-mcp/gateway.json 启用其他本地 stdio MCP（如 /desktop/mcp、/agent/mcp）
-  npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
+  # 同时挂载 /browser/mcp（21 个浏览器工具）+ /agent/mcp（10 个沙盒工作区执行与异步本地 Agent 调度工具）
+  npx -y local-browser-mcp gateway --enable-agent --workspace . --public-url https://YOUR_HOST
   ```
-  不同能力按路径解耦（`/browser/mcp`、`/desktop/mcp`、`/agent/mcp`），不膨胀单个应用的工具 Schema；且远程 HTTP 模式下 `browser_wait_for_human` 自动转为异步短返回（`status: "waiting_for_human"`），避免公网网关超时。
+  - **`/browser/mcp`**（接入为 `@LocalBrowser`）：操作本机 Chrome / Edge 浏览器。
+  - **`/agent/mcp`**（接入为 `@LocalAgent`，默认关闭、需显式 `--enable-agent` 开启且严格限制在 `--workspace` 目录内）：
+    - **零本地大模型 Token 消耗的确定性执行器**：`local_workspace_info`、`local_list_files`、`local_read_file`、`local_write_file`、`local_run_command` —— 思考规划全部在网页版/手机 Gemini 完成，本地只跑零推理成本的代码执行器。
+    - **异步本地 Agent 调度器**：`agent_dispatch_task`（支持 `codex` / `claude` / `shell`）、`agent_task_status`、`agent_read_logs`、`agent_stop_task`、`agent_list_tasks` —— 重度多步代码任务在后台异步运行，彻底避免云端 30~60 秒 HTTP 超时。
+
+- **通道 B：1 次确定性调用网页版 Gemini（`browser_gemini_ask` / `local-browser-mcp ask`）**：
+  当本地脚本或工作流确实需要借用网页版 Gemini 独占能力（如 Notebook / Deep Research / 独立双模型审稿）时，彻底告别 6 步 `snapshot + click + sleep`：
+  ```bash
+  # 任意本地脚本 / 终端直接调用，本地 LLM 消耗为 0
+  npx -y local-browser-mcp ask "用一句话总结固态电解质的核心挑战"
+  ```
+  或在 MCP 中单次调用 `browser_gemini_ask({ prompt })`（0 DOM 快照污染 + 基于生成状态与文本稳定的精准完成检测）。
 
 ---
 
@@ -100,7 +110,7 @@ Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **�
 
 ---
 
-## 提供的 20 个 MCP 工具
+## 提供的 MCP 工具（21 个浏览器工具 + 10 个可选 `/agent/mcp` 本地执行与 Agent 调度工具）
 
 | 权限级别 | 工具名 | 说明 |
 |---|---|---|
@@ -116,6 +126,7 @@ Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **�
 | 导航 | `browser_wait_for_human` | 置顶标签页等待用户本人完成人机验证或 SSO 登录 |
 | 导航 | `browser_select` | 切换偏好浏览器、`profile_mode`（`research`/`managed`/`attach`）及账号 |
 | 导航 | `browser_launch_research` | 一键启动独立隔离的科研浏览器窗口 |
+| 导航 | `browser_gemini_ask` | **1 次确定性调用网页版 Gemini**（0 DOM 快照 Token，自动判定生成完毕） |
 | 导航 | `browser_close_tab` | 关闭指定或当前标签页 |
 | 写操作 | `browser_click` / `browser_type` / `browser_press` / `browser_scroll` | 交互操作（受域名策略与跨域写操作护栏保护） |
 | 写操作 | `browser_download` | 基于已授权会话下载 PDF/SI（支持 CDP 原生下载回退，受跨域校验保护） |

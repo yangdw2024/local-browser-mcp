@@ -1,9 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { LocalBrowserManager } from "./cdp-client.js";
+import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.6.0";
+export const PACKAGE_VERSION = "0.7.0";
 
 export const SERVER_INSTRUCTIONS = [
   "local-browser-mcp connects you to the user's real local Chromium browser (Chrome/Edge/Brave) over CDP for local assistance on sessions the user has already legitimately logged into and authorized.",
@@ -691,6 +692,50 @@ export function createMcpServer(
         const res = await manager.extractLinks({
           tabId: args.tab_id,
           includeOther: args.include_other,
+        });
+        return okJson(res);
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "browser_gemini_ask",
+    {
+      title: "Ask Logged-In Gemini Web (1-Call Deterministic Recipe)",
+      description:
+        "Deterministic single-call recipe for querying the user's logged-in Gemini Web tab (e.g. for Notebook / Deep Research / second-opinion review) with 0 DOM snapshot tokens and automatic generation-completion detection. Use only when Gemini Web's unique capabilities or independent review add value.",
+      inputSchema: {
+        prompt: z.string().min(1).describe("Prompt to send to Gemini Web."),
+        tab_id: z.string().optional().describe("Optional existing Gemini tab id to continue in."),
+        new_chat: z
+          .boolean()
+          .optional()
+          .describe("Open a fresh Gemini chat tab instead of reusing an existing one (default: true)."),
+        close_tab: z
+          .boolean()
+          .optional()
+          .describe("Close the newly opened temporary tab after reading the answer (default: false)."),
+        timeout_ms: z
+          .number()
+          .int()
+          .min(5000)
+          .max(300000)
+          .optional()
+          .describe("Max wait timeout for response completion in ms (default: 90000)."),
+      },
+      annotations: INTERACTIVE_NON_DESTRUCTIVE,
+    },
+    async (args) => {
+      try {
+        const res = await askGeminiWeb(manager, {
+          prompt: args.prompt,
+          tabId: args.tab_id,
+          newChat: args.new_chat,
+          closeTab: args.close_tab,
+          timeoutMs: args.timeout_ms,
+          wrapUntrusted: true,
         });
         return okJson(res);
       } catch (err) {

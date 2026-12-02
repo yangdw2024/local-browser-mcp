@@ -7,6 +7,8 @@ import {
 } from "./browser-launcher.js";
 import { loadPreferences, normalizeChannel, normalizeProfileMode, savePreferences } from "./preferences.js";
 import { getDefaultSecurityPolicy } from "./security.js";
+import { LocalBrowserManager } from "./cdp-client.js";
+import { askGeminiWeb } from "./recipes/gemini.js";
 import { createDefaultConfig, PACKAGE_VERSION, resolveHttpAuthConfig } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import {
@@ -73,7 +75,8 @@ COMMANDS:
   launch      Launch an isolated Research Profile (or managed browser) with CDP enabled
   doctor      Check detected browsers, Chrome/Edge 136+ CDP status, security policy, and clients
   serve       Start the MCP server (default command when omitted)
-  gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + stdio upstreams)
+  gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + /agent/mcp + upstreams)
+  ask         Query logged-in Gemini Web in 1 deterministic call with 0 local LLM tokens
   setup       Print copy-paste MCP config snippets for all supported agents (incl. Gemini)
 
 OPTIONS (select):
@@ -127,10 +130,15 @@ OPTIONS (serve):
 OPTIONS (gateway):
   gateway init              Create sample ~/.local-browser-mcp/gateway.json
   --config <path>           Path to gateway.json (default: ~/.local-browser-mcp/gateway.json)
+  --enable-agent            Opt-in: mount Local Workspace Executor & Async Agent Bridge at /agent/mcp
+  --workspace <dir>         Confined workspace root directory for /agent/mcp (default: cwd)
   --port <num>              Gateway listen port (default: 8765)
   --host <addr>             Gateway listen host (default: 127.0.0.1)
   --auth <mode>             oauth | cloudflare-access | bearer | none (default: oauth)
   --public-url <https://..> Public HTTPS origin of Cloudflare Tunnel or Tailscale Funnel
+
+OPTIONS (ask):
+  local-browser-mcp ask "<prompt>" [--reuse] [--close] [--timeout 90000] [--json]
 
 EXAMPLES:
   local-browser-mcp ui
@@ -399,6 +407,39 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "ask") {
+    const prompt = positional.slice(1).join(" ").trim();
+    if (!prompt) {
+      console.error('Usage: local-browser-mcp ask "<prompt>" [--reuse] [--close] [--timeout 90000] [--json]');
+      process.exitCode = 1;
+      return;
+    }
+    const config = createDefaultConfig({
+      cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
+      browserChannel:
+        typeof flags.channel === "string" ? (flags.channel as ServerConfig["browserChannel"]) : undefined,
+      autoLaunch: flags["auto-launch"] === true ? true : undefined,
+    });
+    const manager = new LocalBrowserManager(config);
+    try {
+      const res = await askGeminiWeb(manager, {
+        prompt,
+        newChat: flags.reuse === true ? false : true,
+        closeTab: flags.close === true,
+        timeoutMs: typeof flags.timeout === "string" ? Number(flags.timeout) : undefined,
+        wrapUntrusted: false,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.response);
+      }
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
   if (command === "gateway") {
     const sub = positional[1];
     const configPath =
@@ -464,6 +505,11 @@ async function main(): Promise<void> {
         host: typeof flags.host === "string" ? flags.host : fileCfg.host ?? "127.0.0.1",
         publicUrl: auth.publicUrl,
         mountBrowser: fileCfg.mountBrowser ?? true,
+        mountAgent: flags["enable-agent"] === true ? true : Boolean(fileCfg.mountAgent),
+        agentWorkspace:
+          typeof flags.workspace === "string"
+            ? flags.workspace
+            : fileCfg.agentWorkspace || process.cwd(),
         auth,
         upstreams: fileCfg.upstreams ?? [],
       },

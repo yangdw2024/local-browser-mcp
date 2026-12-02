@@ -68,7 +68,17 @@ export {
   sanitizeSnapshotResult,
 } from "./security.js";
 export { mountDshRoutes, apply } from "./dsh-host.js";
+export {
+  LocalAgentBridgeManager,
+  createAgentBridgeMcpServer,
+  detectLocalCliTools,
+  resolveConfinedPath,
+  isSensitiveFilename,
+} from "./agent-bridge.js";
+export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
 export type * from "./types.js";
 export type * from "./auto-installer.js";
 export type * from "./gui-wizard.js";
 export type * from "./dsh-host.js";
+export type * from "./agent-bridge.js";
+export type * from "./recipes/gemini.js";

@@ -74,11 +74,12 @@ npx -y local-browser-mcp serve --http --stateless --port 8765 \\
   --cf-access-aud YOUR_APPLICATION_AUD
 \`\`\`
 
-Option C — Multi-MCP Gateway (share one tunnel & OAuth across Browser + Desktop + Local Agent):
+Option C — Multi-MCP Gateway (Web/Mobile Gemini controls BOTH your Browser AND Local Workspace/Agents over ONE tunnel & OAuth):
 \`\`\`bash
-npx -y local-browser-mcp gateway init
-npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
-# Mounts /browser/mcp, /desktop/mcp, /agent/mcp under one OAuth 2.1 gate
+npx -y local-browser-mcp gateway --enable-agent --workspace . --public-url https://YOUR_HOST
+# Mounts:
+#   https://YOUR_HOST/browser/mcp  -> @LocalBrowser (21 tools)
+#   https://YOUR_HOST/agent/mcp    -> @LocalAgent (10 tools: files, commands, async codex/claude dispatch)
 \`\`\``,
 
     codex: `### OpenAI Codex CLI (~/.codex/config.toml)

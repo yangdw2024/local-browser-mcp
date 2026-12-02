@@ -263,7 +263,7 @@ test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations
       };
     };
     const byName = new Map(listPayload.result.tools.map((t) => [t.name, t]));
-    assert.equal(byName.size, 20);
+    assert.equal(byName.size, 21);
     assert.equal(byName.get("browser_status")?.annotations?.readOnlyHint, true);
     assert.equal(byName.get("browser_status")?.annotations?.destructiveHint, false);
     assert.equal(byName.get("browser_extract_text")?.annotations?.readOnlyHint, true);
@@ -412,7 +412,7 @@ await s.connect(new StdioServerTransport());
     });
     assert.equal(browserRes.status, 200);
     const browserPayload = extractSseJson(await browserRes.text()) as { result: { tools: Array<{ name: string }> } };
-    assert.equal(browserPayload.result.tools.length, 20);
+    assert.equal(browserPayload.result.tools.length, 21);
 
     // /echo/mcp proxies tools/list and tools/call to downstream stdio MCP
     const echoListRes = await fetch(`${gw.url}/echo/mcp`, {

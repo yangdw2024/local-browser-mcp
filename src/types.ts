@@ -188,6 +188,10 @@ export interface GatewayConfig {
   auth: HttpAuthConfig;
   /** Mount built-in local-browser-mcp at /browser/mcp and /mcp (default: true) */
   mountBrowser?: boolean;
+  /** Opt-in: mount built-in sandboxed Local Workspace Executor & Async Agent Bridge at /agent/mcp */
+  mountAgent?: boolean;
+  /** Workspace root directory confined for /agent/mcp (default: process.cwd()) */
+  agentWorkspace?: string;
   /** Additional local stdio MCP servers routed by path /<route>/mcp */
   upstreams: GatewayUpstreamConfig[];
 }

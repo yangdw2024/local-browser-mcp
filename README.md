@@ -78,13 +78,23 @@ Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable
     --cf-team-domain yourteam.cloudflareaccess.com \
     --cf-access-aud YOUR_APPLICATION_AUD
   ```
-- **Option C — Path-Routed Multi-MCP Gateway (Browser + Desktop + Local Agent over ONE tunnel & OAuth)**:
+- **Option C — Control-Plane Inversion Gateway (Web/Mobile Gemini controls BOTH Browser AND Local Workspace / Local Agents over ONE tunnel & OAuth)**:
   ```bash
-  npx -y local-browser-mcp gateway init
-  # Edit ~/.local-browser-mcp/gateway.json to add stdio MCPs (e.g. /desktop/mcp, /agent/mcp)
-  npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
+  # Mount /browser/mcp (21 browser tools) + /agent/mcp (10 sandboxed local executor & async codex/claude tools)
+  npx -y local-browser-mcp gateway --enable-agent --workspace . --public-url https://YOUR_HOST
   ```
-  Each MCP stays isolated on its own path (`/browser/mcp`, `/desktop/mcp`, `/agent/mcp`) — zero tool-schema bloat, shared OAuth 2.1 + single HTTPS tunnel, and non-blocking `browser_wait_for_human` so cloud gateways never time out.
+  - **`/browser/mcp`** (`@LocalBrowser`): your local Chrome/Edge browser.
+  - **`/agent/mcp`** (`@LocalAgent`, opt-in via `--enable-agent`, strictly confined to `--workspace`):
+    - **0 local LLM tokens**: `local_workspace_info`, `local_list_files`, `local_read_file`, `local_write_file`, `local_run_command` — Gemini thinks in the cloud, your machine executes deterministically.
+    - **Async local Agent dispatch**: `agent_dispatch_task` (`codex` / `claude` / `shell`), `agent_task_status`, `agent_read_logs`, `agent_stop_task`, `agent_list_tasks` — heavy coding jobs run asynchronously in the background without hitting cloud HTTP timeouts.
+
+- **Deterministic 1-Call Gemini Web Recipe (Channel B — 0 DOM snapshot bloat)**:
+  When a local script or agent genuinely needs Gemini Web's unique features (Notebooks, Deep Research, independent second-opinion review), avoid multi-step `snapshot + click` loops:
+  ```bash
+  # 0 local LLM tokens from any terminal/script
+  npx -y local-browser-mcp ask "Summarize key design tradeoffs of solid-state electrolytes"
+  ```
+  Or call the single atomic MCP tool `browser_gemini_ask({ prompt })` (event/stability-based completion, no blind `sleep`).
 
 ---
 
@@ -98,7 +108,7 @@ Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable
 
 ---
 
-## Available MCP Tools (20)
+## Available MCP Tools (21 Browser + 10 Opt-In Agent Bridge)
 
 | Tier | Tool | Description |
 |---|---|---|
@@ -115,6 +125,7 @@ Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable
 | Navigate | `browser_wait_for_human` | Focus tab and wait for human completion of interactive SSO / human checks |
 | Navigate | `browser_select` | Switch preferred browser channel (`auto`/`chrome`/`edge`/`brave`), `profile_mode`, and profile |
 | Navigate | `browser_launch_research` | Launch an isolated Research Browser Profile separated from everyday personal cookies |
+| Navigate | `browser_gemini_ask` | **1-call deterministic Gemini Web recipe** (0 DOM snapshot tokens, stability-based completion) |
 | Navigate | `browser_close_tab` | Close a specific tab or active tab |
 | Write | `browser_click` | Click element (`ref` / `selector` / `x,y`), guarded by cross-origin write policy |
 | Write | `browser_type` | Insert text into target element, guarded by cross-origin write policy |

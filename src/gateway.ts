@@ -13,6 +13,7 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import { createAgentBridgeMcpServer, LocalAgentBridgeManager } from "./agent-bridge.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { createDefaultConfig, createMcpServer, PACKAGE_VERSION } from "./mcp-server.js";
 import { HttpAuthController, isLoopbackAddress } from "./oauth.js";
@@ -31,6 +32,8 @@ export function initSampleGatewayConfig(filePath: string = getDefaultGatewayConf
     host: "127.0.0.1",
     publicUrl: "",
     mountBrowser: true,
+    mountAgent: false,
+    agentWorkspace: ".",
     auth: {
       mode: "oauth",
     },
@@ -40,13 +43,6 @@ export function initSampleGatewayConfig(filePath: string = getDefaultGatewayConf
         name: "Local Desktop MCP (example — disabled until enabled: true)",
         command: "npx",
         args: ["-y", "your-desktop-mcp-package"],
-        enabled: false,
-      },
-      {
-        route: "agent",
-        name: "Local Agent Bridge MCP (example — disabled until enabled: true)",
-        command: "npx",
-        args: ["-y", "your-agent-bridge-mcp"],
         enabled: false,
       },
     ],
@@ -199,6 +195,7 @@ export async function startMcpGateway(
   }
 
   const mountBrowser = gatewayConfig.mountBrowser !== false;
+  const mountAgent = Boolean(gatewayConfig.mountAgent);
   const auth = new HttpAuthController({
     ...gatewayConfig.auth,
     publicUrl: gatewayConfig.auth.publicUrl ?? gatewayConfig.publicUrl,
@@ -214,6 +211,12 @@ export async function startMcpGateway(
       )
     : null;
 
+  const agentBridge = mountAgent
+    ? new LocalAgentBridgeManager({
+        workspaceRoot: gatewayConfig.agentWorkspace || process.cwd(),
+      })
+    : null;
+
   const upstreams = new Map<string, StdioUpstreamProxy>();
   for (const item of gatewayConfig.upstreams ?? []) {
     if (item.enabled === false) continue;
@@ -224,12 +227,18 @@ export async function startMcpGateway(
     if (slug === "browser" && mountBrowser) {
       throw new Error(`Route "browser" is reserved for built-in local-browser-mcp (set mountBrowser: false to override).`);
     }
+    if (slug === "agent" && mountAgent) {
+      throw new Error(`Route "agent" is reserved for built-in local-agent-bridge (set mountAgent: false to override).`);
+    }
     upstreams.set(slug, new StdioUpstreamProxy({ ...item, route: slug }));
   }
 
   const exposedRoutes: string[] = [];
   if (mountBrowser) {
     exposedRoutes.push("/mcp", "/browser/mcp");
+  }
+  if (mountAgent) {
+    exposedRoutes.push("/agent/mcp");
   }
   for (const slug of upstreams.keys()) {
     exposedRoutes.push(`/${slug}/mcp`);
@@ -274,12 +283,14 @@ export async function startMcpGateway(
       return;
     }
 
-    // Match /mcp, /browser/mcp, or /<slug>/mcp
-    let targetKind: "browser" | "upstream" | null = null;
+    // Match /mcp, /browser/mcp, /agent/mcp, or /<slug>/mcp
+    let targetKind: "browser" | "agent" | "upstream" | null = null;
     let upstreamProxy: StdioUpstreamProxy | undefined;
 
     if (mountBrowser && (normalizedPath === "/mcp" || normalizedPath === "/browser/mcp")) {
       targetKind = "browser";
+    } else if (mountAgent && normalizedPath === "/agent/mcp") {
+      targetKind = "agent";
     } else if (normalizedPath.endsWith("/mcp")) {
       const parts = normalizedPath.split("/").filter(Boolean);
       if (parts.length === 2 && parts[1] === "mcp") {
@@ -334,6 +345,17 @@ export async function startMcpGateway(
       return;
     }
 
+    if (targetKind === "agent" && agentBridge) {
+      const server = createAgentBridgeMcpServer(agentBridge);
+      res.on("close", () => {
+        transport.close().catch(() => {});
+        server.close().catch(() => {});
+      });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, body);
+      return;
+    }
+
     if (targetKind === "upstream" && upstreamProxy) {
       const proxyServer = upstreamProxy.createProxyServer();
       res.on("close", () => {
@@ -367,6 +389,7 @@ export async function startMcpGateway(
 
   const close = async () => {
     browserManager?.dispose();
+    agentBridge?.dispose();
     await Promise.allSettled([...upstreams.values()].map((u) => u.dispose()));
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };

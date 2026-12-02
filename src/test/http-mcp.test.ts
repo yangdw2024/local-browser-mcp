@@ -45,13 +45,14 @@ test("Streamable HTTP MCP server handles health, initialize, and tools/list", as
     assert.equal(listRes.status, 200);
     const listText = await listRes.text();
     const names = [...listText.matchAll(/"name":"(browser_[^"]+)"/g)].map((m) => m[1]);
-    assert.equal(names.length, 20, `expected 20 tools, got ${names.length}: ${names.join(", ")}`);
+    assert.equal(names.length, 21, `expected 21 tools, got ${names.length}: ${names.join(", ")}`);
     assert.ok(names.includes("browser_download"));
     assert.ok(names.includes("browser_wait_for_human"));
     assert.ok(names.includes("browser_discover"));
     assert.ok(names.includes("browser_select"));
     assert.ok(names.includes("browser_launch_research"));
     assert.ok(names.includes("browser_extract_links"));
+    assert.ok(names.includes("browser_gemini_ask"));
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }

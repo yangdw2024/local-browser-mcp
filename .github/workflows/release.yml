@@ -32,4 +32,5 @@ jobs:
           generate_release_notes: true
           files: |
             scripts/一键安装配置.cmd
+            scripts/一键启动Gemini远控网关.cmd
             scripts/install-macos.command

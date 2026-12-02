@@ -1873,6 +1873,36 @@ export class LocalBrowserManager {
     return { tabId: session.targetId, cookies: res.cookies ?? [] };
   }
 
+  /**
+   * Internal helper for audited built-in deterministic site recipes (e.g. Gemini Web).
+   * Always enforces domain policy and optional expected hostname constraint without
+   * opening arbitrary user-supplied JS via browser_evaluate.
+   */
+  async evalRecipeExpression<T>(opts: {
+    tabId?: string;
+    expectedHostSuffix?: string;
+    expression: string;
+    timeoutMs?: number;
+  }): Promise<{ tabId: string; url: string; value: T }> {
+    const { session, url } = await this.getSession(opts.tabId);
+    if (opts.expectedHostSuffix) {
+      let host = "";
+      try {
+        host = new URL(url).hostname.toLowerCase();
+      } catch {
+        // ignore
+      }
+      const suffix = opts.expectedHostSuffix.toLowerCase();
+      if (host !== suffix && !host.endsWith("." + suffix)) {
+        throw new Error(
+          `Recipe domain mismatch: expected "${opts.expectedHostSuffix}", got "${host || url}".`
+        );
+      }
+    }
+    const value = await this.evalExpression<T>(session, opts.expression, opts.timeoutMs ?? 20000);
+    return { tabId: session.targetId, url, value };
+  }
+
   private async evalExpression<T>(
     session: TabSession,
     expression: string,
