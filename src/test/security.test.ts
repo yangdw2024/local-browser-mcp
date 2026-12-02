@@ -33,7 +33,7 @@ test("default security policy blocks high-risk banking, password, webmail, cloud
     "https://github.com/login/oauth/authorize?client_id=123",
     "https://accounts.google.com/o/oauth2/v2/auth",
     "http://169.254.169.254/latest/meta-data/",
-    "file:///C:/Users/Administrator/.ssh/id_rsa",
+    "file:///etc/passwd",
     "chrome://password-manager/passwords",
     "javascript:alert(1)",
   ];

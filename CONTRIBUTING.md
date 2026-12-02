@@ -18,8 +18,10 @@ npm test
 - `src/security.ts` — Least-privilege domain allowlist/denylist engine, write-operation & cross-origin guards, and indirect prompt-injection sanitization.
 - `src/preferences.ts` — Shared persistent configuration (`~/.local-browser-mcp/config.json`).
 - `src/cdp-client.ts` — Browser-level CDP multiplexer, DOM snapshot, interactive actions, link extractor, and authenticated `fetch` + native CDP download fallback.
-- `src/mcp-server.ts` — 20 MCP tools registered via `@modelcontextprotocol/sdk`.
-- `src/transports.ts` — `stdio` and `Streamable HTTP` MCP server transports.
+- `src/mcp-server.ts` — 20 MCP tools with `readOnlyHint`/`destructiveHint` Tool Annotations and server-level routing `instructions`.
+- `src/oauth.ts` — OAuth 2.1 (PKCE `S256` + RFC 7591 DCR + RFC 8414/9728 metadata + Google redirect allowlist), Bearer token, and Cloudflare Access JWT verification.
+- `src/transports.ts` — `stdio`, stateful Streamable HTTP, and stateless Streamable HTTP (`405` on `GET /mcp`) for Gemini Developer Mode & cloud tunnels.
+- `src/gateway.ts` — Thin path-routed Multi-MCP Gateway (`/browser/mcp` + configurable local `stdio` MCP upstreams under one OAuth 2.1 gate).
 - `src/auto-installer.ts` — Safe backup-first config merger for Codex, Antigravity, Trae / Trae CN, Claude, and Cursor.
 - `src/gui-wizard.ts` — Localhost Web Setup Wizard (`127.0.0.1`) with CSRF protection.
 - `src/dsh-host.ts` & `client/dsh-client.js` — Native DeepSeek Harness (DSH) Host HTTP bridge and `Settings → Local browser` React panel.

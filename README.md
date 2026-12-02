@@ -59,6 +59,33 @@ npx -y local-browser-mcp install
    - Launch an isolated **Research window**
    - Switch active browser, security mode (`Standard` / `Research Strict`), write guard (`Confirm cross-origin` / `Read-only`), and `browser_evaluate` toggle live without restarting DSH.
 
+### Option 4: Gemini Developer Mode (Web & Mobile) & Multi-MCP Gateway
+Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable HTTP (`POST /mcp`)**, **public HTTPS**, **OAuth 2.1 (`PKCE S256`)**, and MCP **Tool Annotations** (`readOnlyHint` / `destructiveHint`) — all built into `v0.6.0`:
+
+- **Option A — Tailscale Funnel + Built-in OAuth 2.1 (zero custom domain)**:
+  ```bash
+  # 1. Start stateless Streamable HTTP + OAuth 2.1 (prints a local consent passcode)
+  npx -y local-browser-mcp serve --gemini --public-url https://YOUR_NODE.YOUR_TAILNET.ts.net
+
+  # 2. Expose 127.0.0.1:8765 over trusted HTTPS
+  tailscale funnel 8765
+  ```
+  Then open `https://gemini.google.com/devmode` → **+ Create new** → enter `https://YOUR_NODE.YOUR_TAILNET.ts.net/mcp`.
+- **Option B — Cloudflare Named Tunnel + Cloudflare Access Managed OAuth**:
+  ```bash
+  npx -y local-browser-mcp serve --http --stateless --port 8765 \
+    --auth cloudflare-access \
+    --cf-team-domain yourteam.cloudflareaccess.com \
+    --cf-access-aud YOUR_APPLICATION_AUD
+  ```
+- **Option C — Path-Routed Multi-MCP Gateway (Browser + Desktop + Local Agent over ONE tunnel & OAuth)**:
+  ```bash
+  npx -y local-browser-mcp gateway init
+  # Edit ~/.local-browser-mcp/gateway.json to add stdio MCPs (e.g. /desktop/mcp, /agent/mcp)
+  npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
+  ```
+  Each MCP stays isolated on its own path (`/browser/mcp`, `/desktop/mcp`, `/agent/mcp`) — zero tool-schema bloat, shared OAuth 2.1 + single HTTPS tunnel, and non-blocking `browser_wait_for_human` so cloud gateways never time out.
+
 ---
 
 ## Architecture & Ecosystem Boundary

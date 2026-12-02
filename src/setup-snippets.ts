@@ -1,5 +1,6 @@
 export type ClientTarget =
   | "dsh"
+  | "gemini"
   | "codex"
   | "antigravity"
   | "doubao"
@@ -50,6 +51,34 @@ Option B — Custom cordis.patch.yml:
         command: npx
         args: ${npxArgsJson}
         failOnStartupError: false
+\`\`\``,
+
+    gemini: `### Gemini Developer Mode (Web & Mobile Connected Apps)
+Gemini Developer Mode is a cloud MCP client requiring a **public HTTPS Streamable HTTP** endpoint with **OAuth 2.1 (PKCE S256)**.
+
+Option A — Tailscale Funnel + Built-in OAuth 2.1 (no custom domain needed):
+\`\`\`bash
+# 1. Start stateless Streamable HTTP MCP with built-in OAuth 2.1 (prints a local passcode)
+npx -y local-browser-mcp serve --gemini --public-url https://YOUR_NODE.YOUR_TAILNET.ts.net
+
+# 2. Expose port 8765 over trusted HTTPS
+tailscale funnel 8765
+\`\`\`
+Then open https://gemini.google.com/devmode → **+ Create new** → enter \`https://YOUR_NODE.YOUR_TAILNET.ts.net/mcp\`.
+
+Option B — Cloudflare Named Tunnel + Cloudflare Access Managed OAuth:
+\`\`\`bash
+npx -y local-browser-mcp serve --http --stateless --port 8765 \\
+  --auth cloudflare-access \\
+  --cf-team-domain yourteam.cloudflareaccess.com \\
+  --cf-access-aud YOUR_APPLICATION_AUD
+\`\`\`
+
+Option C — Multi-MCP Gateway (share one tunnel & OAuth across Browser + Desktop + Local Agent):
+\`\`\`bash
+npx -y local-browser-mcp gateway init
+npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
+# Mounts /browser/mcp, /desktop/mcp, /agent/mcp under one OAuth 2.1 gate
 \`\`\``,
 
     codex: `### OpenAI Codex CLI (~/.codex/config.toml)

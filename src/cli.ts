@@ -7,8 +7,14 @@ import {
 } from "./browser-launcher.js";
 import { loadPreferences, normalizeChannel, normalizeProfileMode, savePreferences } from "./preferences.js";
 import { getDefaultSecurityPolicy } from "./security.js";
-import { createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
+import { createDefaultConfig, PACKAGE_VERSION, resolveHttpAuthConfig } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
+import {
+  getDefaultGatewayConfigPath,
+  initSampleGatewayConfig,
+  loadGatewayConfig,
+  startMcpGateway,
+} from "./gateway.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
 import {
   CLIENT_DEFINITIONS,
@@ -18,7 +24,7 @@ import {
   type ManagedClientId,
 } from "./auto-installer.js";
 import { startGuiWizard } from "./gui-wizard.js";
-import type { SecurityMode, ServerConfig, WritePolicy } from "./types.js";
+import type { HttpAuthMode, SecurityMode, ServerConfig, WritePolicy } from "./types.js";
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -67,7 +73,8 @@ COMMANDS:
   launch      Launch an isolated Research Profile (or managed browser) with CDP enabled
   doctor      Check detected browsers, Chrome/Edge 136+ CDP status, security policy, and clients
   serve       Start the MCP server (default command when omitted)
-  setup       Print copy-paste MCP config snippets for all supported agents
+  gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + stdio upstreams)
+  setup       Print copy-paste MCP config snippets for all supported agents (incl. Gemini)
 
 OPTIONS (select):
   --channel <name>          auto | chrome | edge | brave | chromium
@@ -104,8 +111,26 @@ OPTIONS (serve):
   --profile-dir <name>      Profile directory name (e.g. "Default", "Profile 1")
   --download-dir <dir>      Default directory for browser_download (default: cwd)
   --http                    Run Streamable HTTP MCP server instead of stdio
-  --port <num>              HTTP listen port when --http is set (default: 3845)
+  --stateless               Stateless Streamable HTTP (returns 405 on GET /mcp; best for cloud tunnels)
+  --gemini                  Gemini Developer Mode preset (--http --stateless --auth oauth --port 8765)
+  --auth <mode>             none | bearer | oauth | cloudflare-access
+  --public-url <https://..> Public HTTPS origin for OAuth 2.1 issuer & resource metadata
+  --auth-token <token>      Static Bearer token (when --auth bearer)
+  --auth-passcode <code>    Local consent passcode (when --auth oauth; auto-generated if omitted)
+  --oauth-client-id <id>    Optional manual OAuth client_id for Gemini manual credentials
+  --oauth-client-secret <s> Optional manual OAuth client_secret
+  --cf-access-aud <aud>     Cloudflare Access Application AUD (when --auth cloudflare-access)
+  --cf-team-domain <domain> Cloudflare Zero Trust team domain (e.g. myteam.cloudflareaccess.com)
+  --port <num>              HTTP listen port when --http is set (default: 3845, or 8765 with --gemini)
   --host <addr>             HTTP listen host when --http is set (default: 127.0.0.1)
+
+OPTIONS (gateway):
+  gateway init              Create sample ~/.local-browser-mcp/gateway.json
+  --config <path>           Path to gateway.json (default: ~/.local-browser-mcp/gateway.json)
+  --port <num>              Gateway listen port (default: 8765)
+  --host <addr>             Gateway listen host (default: 127.0.0.1)
+  --auth <mode>             oauth | cloudflare-access | bearer | none (default: oauth)
+  --public-url <https://..> Public HTTPS origin of Cloudflare Tunnel or Tailscale Funnel
 
 EXAMPLES:
   local-browser-mcp ui
@@ -349,6 +374,7 @@ async function main(): Promise<void> {
     const client = (typeof flags.client === "string" ? flags.client : "all") as ClientTarget;
     const validClients: ClientTarget[] = [
       "dsh",
+      "gemini",
       "codex",
       "antigravity",
       "doubao",
@@ -373,7 +399,95 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "gateway") {
+    const sub = positional[1];
+    const configPath =
+      typeof flags.config === "string" ? flags.config : getDefaultGatewayConfigPath();
+
+    if (sub === "init") {
+      const created = initSampleGatewayConfig(configPath);
+      console.log(
+        JSON.stringify(
+          {
+            status: "created",
+            configPath: created,
+            nextStep:
+              "Edit upstreams in gateway.json (set enabled: true for any extra stdio MCPs), then run `local-browser-mcp gateway --public-url https://YOUR_HOST`.",
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    const fileCfg = loadGatewayConfig(configPath);
+    const authMode =
+      (typeof flags.auth === "string" ? (flags.auth as HttpAuthMode) : undefined) ??
+      fileCfg.auth?.mode ??
+      "oauth";
+
+    const auth = resolveHttpAuthConfig({
+      ...fileCfg.auth,
+      mode: authMode,
+      publicUrl:
+        typeof flags["public-url"] === "string"
+          ? flags["public-url"]
+          : fileCfg.auth?.publicUrl ?? fileCfg.publicUrl,
+      bearerToken:
+        typeof flags["auth-token"] === "string" ? flags["auth-token"] : fileCfg.auth?.bearerToken,
+      oauthPasscode:
+        typeof flags["auth-passcode"] === "string"
+          ? flags["auth-passcode"]
+          : fileCfg.auth?.oauthPasscode,
+      oauthClientId:
+        typeof flags["oauth-client-id"] === "string"
+          ? flags["oauth-client-id"]
+          : fileCfg.auth?.oauthClientId,
+      oauthClientSecret:
+        typeof flags["oauth-client-secret"] === "string"
+          ? flags["oauth-client-secret"]
+          : fileCfg.auth?.oauthClientSecret,
+      cfAccessAud:
+        typeof flags["cf-access-aud"] === "string"
+          ? flags["cf-access-aud"]
+          : fileCfg.auth?.cfAccessAud,
+      cfTeamDomain:
+        typeof flags["cf-team-domain"] === "string"
+          ? flags["cf-team-domain"]
+          : fileCfg.auth?.cfTeamDomain,
+    });
+
+    await startMcpGateway(
+      {
+        port: typeof flags.port === "string" ? Number(flags.port) : fileCfg.port ?? 8765,
+        host: typeof flags.host === "string" ? flags.host : fileCfg.host ?? "127.0.0.1",
+        publicUrl: auth.publicUrl,
+        mountBrowser: fileCfg.mountBrowser ?? true,
+        auth,
+        upstreams: fileCfg.upstreams ?? [],
+      },
+      {
+        cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
+        autoLaunch: flags["auto-launch"] === true ? true : undefined,
+        profileMode: flags.research === true ? "research" : undefined,
+        downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
+      }
+    );
+    return;
+  }
+
   if (command === "serve") {
+    const geminiPreset = flags.gemini === true;
+    const useHttp = flags.http === true || geminiPreset;
+    const stateless = flags.stateless === true || geminiPreset;
+    const defaultAuthMode: HttpAuthMode | undefined =
+      typeof flags.auth === "string"
+        ? (flags.auth as HttpAuthMode)
+        : geminiPreset
+          ? "oauth"
+          : undefined;
+
     const securityOverride: Partial<{ mode: SecurityMode; writePolicy: WritePolicy }> = {};
     if (typeof flags["security-mode"] === "string") {
       securityOverride.mode = flags["security-mode"] as SecurityMode;
@@ -381,6 +495,18 @@ async function main(): Promise<void> {
     if (typeof flags["write-policy"] === "string") {
       securityOverride.writePolicy = flags["write-policy"] as WritePolicy;
     }
+
+    const httpAuth = resolveHttpAuthConfig({
+      mode: defaultAuthMode,
+      publicUrl: typeof flags["public-url"] === "string" ? flags["public-url"] : undefined,
+      bearerToken: typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined,
+      oauthPasscode: typeof flags["auth-passcode"] === "string" ? flags["auth-passcode"] : undefined,
+      oauthClientId: typeof flags["oauth-client-id"] === "string" ? flags["oauth-client-id"] : undefined,
+      oauthClientSecret:
+        typeof flags["oauth-client-secret"] === "string" ? flags["oauth-client-secret"] : undefined,
+      cfAccessAud: typeof flags["cf-access-aud"] === "string" ? flags["cf-access-aud"] : undefined,
+      cfTeamDomain: typeof flags["cf-team-domain"] === "string" ? flags["cf-team-domain"] : undefined,
+    });
 
     const config = createDefaultConfig({
       cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
@@ -392,12 +518,20 @@ async function main(): Promise<void> {
       userDataDir: typeof flags["user-data-dir"] === "string" ? flags["user-data-dir"] : undefined,
       profileDirectory: typeof flags["profile-dir"] === "string" ? flags["profile-dir"] : undefined,
       downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
-      port: typeof flags.port === "string" ? Number(flags.port) : undefined,
+      port:
+        typeof flags.port === "string"
+          ? Number(flags.port)
+          : geminiPreset
+            ? 8765
+            : undefined,
       host: typeof flags.host === "string" ? flags.host : undefined,
       security: Object.keys(securityOverride).length > 0 ? securityOverride : undefined,
+      stateless,
+      remoteHttp: useHttp,
+      httpAuth,
     });
 
-    if (flags.http) {
+    if (useHttp) {
       await runHttpServer(config);
     } else {
       await runStdioServer(config);

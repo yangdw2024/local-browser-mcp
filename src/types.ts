@@ -138,6 +138,60 @@ export interface NetworkEntry {
   timestamp: number;
 }
 
+export type HttpAuthMode = "none" | "bearer" | "oauth" | "cloudflare-access";
+
+export interface HttpAuthConfig {
+  mode: HttpAuthMode;
+  /** Public HTTPS origin (e.g. https://browser-mcp.example.com) used for OAuth issuer & resource metadata */
+  publicUrl?: string;
+  /** Static Bearer token when mode === "bearer" */
+  bearerToken?: string;
+  /** Local browser-consent passcode when mode === "oauth" (auto-generated if omitted) */
+  oauthPasscode?: string;
+  /** Optional pre-registered manual OAuth client_id (for Gemini manual OAuth settings) */
+  oauthClientId?: string;
+  /** Optional pre-registered manual OAuth client_secret */
+  oauthClientSecret?: string;
+  /** Additional trusted OAuth redirect URI prefixes beyond Google Gemini & localhost */
+  allowedRedirectPrefixes?: string[];
+  /** Cloudflare Access Application Audience (AUD) tag when mode === "cloudflare-access" */
+  cfAccessAud?: string;
+  /** Cloudflare Zero Trust team domain (e.g. myteam.cloudflareaccess.com) */
+  cfTeamDomain?: string;
+  /** Optional custom JWKS JSON or verifier override (for testing / offline verification) */
+  cfVerifySignature?: boolean;
+}
+
+export interface GatewayUpstreamConfig {
+  /** URL route slug, exposed as /<route>/mcp (e.g. "desktop" -> /desktop/mcp) */
+  route: string;
+  /** Human-readable display name */
+  name?: string;
+  /** Executable command for stdio MCP server */
+  command: string;
+  /** Arguments passed to the stdio MCP server */
+  args?: string[];
+  /** Optional working directory */
+  cwd?: string;
+  /** Optional extra environment variables */
+  env?: Record<string, string>;
+  /** Optional server instructions override */
+  instructions?: string;
+  /** Enable or disable this upstream without deleting config */
+  enabled?: boolean;
+}
+
+export interface GatewayConfig {
+  port: number;
+  host: string;
+  publicUrl?: string;
+  auth: HttpAuthConfig;
+  /** Mount built-in local-browser-mcp at /browser/mcp and /mcp (default: true) */
+  mountBrowser?: boolean;
+  /** Additional local stdio MCP servers routed by path /<route>/mcp */
+  upstreams: GatewayUpstreamConfig[];
+}
+
 export interface ServerConfig {
   cdpUrl: string;
   port: number;
@@ -153,4 +207,10 @@ export interface ServerConfig {
   connectTimeoutMs: number;
   preferencesPath?: string;
   security?: Partial<SecurityPolicyConfig>;
+  /** Run Streamable HTTP in stateless mode (recommended for Gemini Developer Mode & cloud tunnels) */
+  stateless?: boolean;
+  /** Remote HTTP mode flag: makes browser_wait_for_human return immediately instead of blocking */
+  remoteHttp?: boolean;
+  /** Authentication configuration for HTTP / Gateway endpoints */
+  httpAuth?: HttpAuthConfig;
 }

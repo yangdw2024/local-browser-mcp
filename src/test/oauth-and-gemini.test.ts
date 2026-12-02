@@ -1,0 +1,458 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  computePkceS256,
+  createDefaultConfig,
+  isRedirectUriAllowed,
+  DEFAULT_ALLOWED_REDIRECT_PREFIXES,
+  startHttpServer,
+  startMcpGateway,
+  SERVER_INSTRUCTIONS,
+} from "../index.js";
+
+function extractSseJson(bodyText: string): Record<string, unknown> {
+  const dataLines = bodyText
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trim())
+    .filter(Boolean);
+  const raw = dataLines.length > 0 ? dataLines[dataLines.length - 1] : bodyText.trim();
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+test("redirect URI allowlist accepts Google Gemini & localhost and blocks untrusted origins", () => {
+  assert.equal(
+    isRedirectUriAllowed("https://oauth-redirect.googleusercontent.com/r/gemini-app-123", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
+    true
+  );
+  assert.equal(
+    isRedirectUriAllowed("https://oauth-redirect-sandbox.googleusercontent.com/a/test", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
+    true
+  );
+  assert.equal(
+    isRedirectUriAllowed("http://127.0.0.1:6274/oauth/callback", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
+    true
+  );
+  assert.equal(
+    isRedirectUriAllowed("https://evil.example.com/callback", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
+    false
+  );
+  assert.equal(
+    isRedirectUriAllowed("javascript:alert(1)", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
+    false
+  );
+});
+
+test("refuses unauthenticated non-loopback HTTP bind", async () => {
+  const cfg = createDefaultConfig({
+    host: "0.0.0.0",
+    port: 0,
+    httpAuth: { mode: "none" },
+  });
+  await assert.rejects(() => startHttpServer(cfg), /Refusing to bind unauthenticated/i);
+});
+
+test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations + instructions", async () => {
+  const passcode = "test-passcode-9988";
+  const handle = await startHttpServer(
+    createDefaultConfig({
+      host: "127.0.0.1",
+      port: 0,
+      stateless: true,
+      remoteHttp: true,
+      httpAuth: {
+        mode: "oauth",
+        oauthPasscode: passcode,
+      },
+    })
+  );
+
+  try {
+    // 1. RFC 8414 & RFC 9728 discovery metadata
+    const asMetaRes = await fetch(`${handle.url}/.well-known/oauth-authorization-server`);
+    assert.equal(asMetaRes.status, 200);
+    const asMeta = (await asMetaRes.json()) as Record<string, unknown>;
+    assert.equal(asMeta.issuer, handle.url);
+    assert.deepEqual(asMeta.code_challenge_methods_supported, ["S256"]);
+
+    const prMetaRes = await fetch(`${handle.url}/.well-known/oauth-protected-resource`);
+    assert.equal(prMetaRes.status, 200);
+    const prMeta = (await prMetaRes.json()) as { authorization_servers: string[] };
+    assert.deepEqual(prMeta.authorization_servers, [handle.url]);
+
+    // 2. Unauthenticated POST /mcp returns 401 with WWW-Authenticate
+    const unauthRes = await fetch(handle.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    assert.equal(unauthRes.status, 401);
+    const wwwAuth = unauthRes.headers.get("www-authenticate") ?? "";
+    assert.match(wwwAuth, /resource_metadata=/);
+
+    // 3. DCR rejects untrusted redirect URI
+    const badReg = await fetch(`${handle.url}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Evil Client",
+        redirect_uris: ["https://attacker.example/cb"],
+      }),
+    });
+    assert.equal(badReg.status, 400);
+
+    // 4. DCR accepts Google Gemini redirect URI
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/gemini-devmode";
+    const regRes = await fetch(`${handle.url}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Connected App",
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const client = (await regRes.json()) as { client_id: string };
+    assert.ok(client.client_id.startsWith("lbm_"));
+
+    // 5. Authorize GET + POST with PKCE S256
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const challenge = computePkceS256(verifier);
+
+    const authGetUrl = new URL(`${handle.url}/oauth/authorize`);
+    authGetUrl.searchParams.set("response_type", "code");
+    authGetUrl.searchParams.set("client_id", client.client_id);
+    authGetUrl.searchParams.set("redirect_uri", redirectUri);
+    authGetUrl.searchParams.set("code_challenge", challenge);
+    authGetUrl.searchParams.set("code_challenge_method", "S256");
+    authGetUrl.searchParams.set("state", "xyz123");
+
+    const authPage = await fetch(authGetUrl);
+    assert.equal(authPage.status, 200);
+    const html = await authPage.text();
+    const tokenMatch = html.match(/name="form_token"\s+value="([^"]+)"/);
+    assert.ok(tokenMatch, "expected hidden form_token in consent HTML");
+    const formToken = tokenMatch[1];
+
+    // Wrong passcode rejected with 403
+    const badConsent = await fetch(`${handle.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ form_token: formToken, passcode: "wrong", decision: "approve" }),
+      redirect: "manual",
+    });
+    assert.equal(badConsent.status, 403);
+
+    // Valid passcode issues 302 redirect with auth code
+    const consentRes = await fetch(`${handle.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ form_token: formToken, passcode, decision: "approve" }),
+      redirect: "manual",
+    });
+    assert.equal(consentRes.status, 302);
+    const location = consentRes.headers.get("location");
+    assert.ok(location);
+    const redirected = new URL(location);
+    const code = redirected.searchParams.get("code");
+    assert.ok(code);
+    assert.equal(redirected.searchParams.get("state"), "xyz123");
+
+    // 6a. Tampered PKCE verifier must fail with 400 (and consumes single-use code!)
+    const badVerifierRes = await fetch(`${handle.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code,
+        code_verifier: "tampered-verifier-value",
+      }),
+    });
+    assert.equal(badVerifierRes.status, 400);
+
+    // Re-issue a fresh code to test valid PKCE exchange
+    const authPage2 = await fetch(authGetUrl);
+    const html2 = await authPage2.text();
+    const formToken2 = html2.match(/name="form_token"\s+value="([^"]+)"/)![1];
+    const consentRes2 = await fetch(`${handle.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ form_token: formToken2, passcode, decision: "approve" }),
+      redirect: "manual",
+    });
+    const code2 = new URL(consentRes2.headers.get("location")!).searchParams.get("code")!;
+
+    // 6b. Exchange fresh code with valid PKCE verifier
+    const tokenRes = await fetch(`${handle.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: client.client_id,
+        redirect_uri: redirectUri,
+        code: code2,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokenRes.status, 200);
+    const tokens = (await tokenRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      token_type: string;
+    };
+    assert.equal(tokens.token_type, "Bearer");
+    assert.ok(tokens.access_token.startsWith("lbm_at_"));
+    assert.ok(tokens.refresh_token.startsWith("lbm_rt_"));
+
+    // 7. Stateless GET /mcp returns 405 Method Not Allowed
+    const getMcp = await fetch(handle.mcpUrl, {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    assert.equal(getMcp.status, 405);
+
+    // 8. Authenticated initialize returns SERVER_INSTRUCTIONS
+    const initRes = await fetch(handle.mcpUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tokens.access_token}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "gemini-test", version: "1.0.0" },
+        },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const initPayload = extractSseJson(await initRes.text()) as {
+      result: { instructions?: string };
+    };
+    assert.equal(initPayload.result.instructions, SERVER_INSTRUCTIONS);
+
+    // 9. Authenticated stateless tools/list (no mcp-session-id!) verifies annotations
+    const listRes = await fetch(handle.mcpUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tokens.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    assert.equal(listRes.status, 200);
+    const listPayload = extractSseJson(await listRes.text()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+        }>;
+      };
+    };
+    const byName = new Map(listPayload.result.tools.map((t) => [t.name, t]));
+    assert.equal(byName.size, 20);
+    assert.equal(byName.get("browser_status")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("browser_status")?.annotations?.destructiveHint, false);
+    assert.equal(byName.get("browser_extract_text")?.annotations?.readOnlyHint, true);
+    assert.equal(byName.get("browser_click")?.annotations?.readOnlyHint, false);
+    assert.equal(byName.get("browser_click")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("browser_evaluate")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("browser_download")?.annotations?.destructiveHint, true);
+
+    // 10. Refresh token rotation works
+    const refreshRes = await fetch(`${handle.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: client.client_id,
+        refresh_token: tokens.refresh_token,
+      }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshed = (await refreshRes.json()) as { access_token: string };
+    assert.ok(refreshed.access_token && refreshed.access_token !== tokens.access_token);
+  } finally {
+    await handle.close();
+  }
+});
+
+test("Cloudflare Access JWT verification validates aud, iss, and expiry", async () => {
+  const handle = await startHttpServer(
+    createDefaultConfig({
+      host: "127.0.0.1",
+      port: 0,
+      stateless: true,
+      httpAuth: {
+        mode: "cloudflare-access",
+        cfAccessAud: "aud-test-12345",
+        cfTeamDomain: "myteam.cloudflareaccess.com",
+        cfVerifySignature: false,
+      },
+    })
+  );
+
+  const makeJwt = (payload: Record<string, unknown>) => {
+    const h = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    return `${h}.${p}.sig`;
+  };
+
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const goodJwt = makeJwt({
+      aud: ["aud-test-12345"],
+      iss: "https://myteam.cloudflareaccess.com",
+      exp: now + 300,
+      email: "researcher@university.edu",
+    });
+    const wrongAudJwt = makeJwt({
+      aud: ["other-aud"],
+      iss: "https://myteam.cloudflareaccess.com",
+      exp: now + 300,
+    });
+    const expiredJwt = makeJwt({
+      aud: ["aud-test-12345"],
+      iss: "https://myteam.cloudflareaccess.com",
+      exp: now - 10,
+    });
+
+    const sendList = (jwt?: string) =>
+      fetch(handle.mcpUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          ...(jwt ? { "cf-access-jwt-assertion": jwt } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+
+    assert.equal((await sendList()).status, 401);
+    assert.equal((await sendList(wrongAudJwt)).status, 401);
+    assert.equal((await sendList(expiredJwt)).status, 401);
+    assert.equal((await sendList(goodJwt)).status, 200);
+  } finally {
+    await handle.close();
+  }
+});
+
+test("Multi-MCP Path-Routed Gateway routes /browser/mcp and downstream stdio /echo/mcp under shared auth", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-gw-"));
+  const mockServerScript = path.join(tmpDir, "echo-mcp.mjs");
+  const sdkServerUrl = new URL("../../node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js", import.meta.url).href;
+  const sdkStdioUrl = new URL("../../node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js", import.meta.url).href;
+
+  fs.writeFileSync(
+    mockServerScript,
+    `import { McpServer } from ${JSON.stringify(sdkServerUrl)};
+import { StdioServerTransport } from ${JSON.stringify(sdkStdioUrl)};
+const s = new McpServer({ name: "echo-upstream", version: "1.0.0" });
+s.registerTool("echo_ping", {
+  description: "Returns pong",
+  inputSchema: {},
+  annotations: { readOnlyHint: true, destructiveHint: false }
+}, async () => ({ content: [{ type: "text", text: "pong-from-upstream" }] }));
+await s.connect(new StdioServerTransport());
+`,
+    "utf8"
+  );
+
+  const gw = await startMcpGateway({
+    port: 0,
+    host: "127.0.0.1",
+    mountBrowser: true,
+    auth: { mode: "bearer", bearerToken: "gw-secret-token" },
+    upstreams: [
+      {
+        route: "echo",
+        name: "Echo Upstream",
+        command: process.execPath,
+        args: [mockServerScript],
+      },
+    ],
+  });
+
+  try {
+    // Health lists mounted routes
+    const health = (await fetch(`${gw.url}/health`).then((r) => r.json())) as { routes: string[] };
+    assert.ok(health.routes.includes("/browser/mcp"));
+    assert.ok(health.routes.includes("/echo/mcp"));
+
+    // Unauthenticated rejected
+    const unauth = await fetch(`${gw.url}/echo/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // /browser/mcp serves built-in browser tools
+    const browserRes = await fetch(`${gw.url}/browser/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer gw-secret-token",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    assert.equal(browserRes.status, 200);
+    const browserPayload = extractSseJson(await browserRes.text()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(browserPayload.result.tools.length, 20);
+
+    // /echo/mcp proxies tools/list and tools/call to downstream stdio MCP
+    const echoListRes = await fetch(`${gw.url}/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer gw-secret-token",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    assert.equal(echoListRes.status, 200);
+    const echoList = extractSseJson(await echoListRes.text()) as {
+      result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> };
+    };
+    assert.equal(echoList.result.tools.length, 1);
+    assert.equal(echoList.result.tools[0].name, "echo_ping");
+    assert.equal(echoList.result.tools[0].annotations?.readOnlyHint, true);
+
+    const echoCallRes = await fetch(`${gw.url}/echo/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer gw-secret-token",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "echo_ping", arguments: {} },
+      }),
+    });
+    assert.equal(echoCallRes.status, 200);
+    const echoCall = extractSseJson(await echoCallRes.text()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    assert.equal(echoCall.result.content[0].text, "pong-from-upstream");
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

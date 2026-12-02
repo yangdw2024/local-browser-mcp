@@ -16,8 +16,27 @@ export {
   inspectUrlForChannel,
   browserMatchesChannel,
 } from "./browser-launcher.js";
-export { createMcpServer, createDefaultConfig, PACKAGE_VERSION } from "./mcp-server.js";
-export { runStdioServer, runHttpServer } from "./transports.js";
+export {
+  createMcpServer,
+  createDefaultConfig,
+  resolveHttpAuthConfig,
+  PACKAGE_VERSION,
+  SERVER_INSTRUCTIONS,
+} from "./mcp-server.js";
+export { runStdioServer, runHttpServer, startHttpServer } from "./transports.js";
+export {
+  HttpAuthController,
+  DEFAULT_ALLOWED_REDIRECT_PREFIXES,
+  computePkceS256,
+  isRedirectUriAllowed,
+  isLoopbackAddress,
+} from "./oauth.js";
+export {
+  startMcpGateway,
+  getDefaultGatewayConfigPath,
+  initSampleGatewayConfig,
+  loadGatewayConfig,
+} from "./gateway.js";
 export {
   CLIENT_DEFINITIONS,
   detectManagedClients,

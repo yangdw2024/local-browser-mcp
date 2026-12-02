@@ -1389,17 +1389,27 @@ export class LocalBrowserManager {
     urlContains?: string;
     selector?: string;
     timeoutMs?: number;
-  } = {}): Promise<{ tabId: string; cleared: boolean; url: string; title: string; elapsedMs: number }> {
+    nonBlocking?: boolean;
+  } = {}): Promise<{
+    status: "cleared" | "waiting_for_human" | "timed_out";
+    tabId: string;
+    cleared: boolean;
+    url: string;
+    title: string;
+    elapsedMs: number;
+    message?: string;
+  }> {
     const { session } = await this.getSession(opts.tabId);
     await this.activateTab(session.targetId);
 
-    const timeoutMs = opts.timeoutMs ?? 120000;
+    const nonBlocking = Boolean(opts.nonBlocking);
+    const timeoutMs = nonBlocking ? 0 : (opts.timeoutMs ?? 120000);
     const start = Date.now();
     const selJson = JSON.stringify(opts.selector ?? null);
     const urlSubJson = JSON.stringify(opts.urlContains ?? null);
 
-    while (Date.now() - start < timeoutMs) {
-      const state = await this.evalExpression<{
+    const checkOnce = async () =>
+      this.evalExpression<{
         url: string;
         title: string;
         challenge: boolean;
@@ -1414,10 +1424,13 @@ export class LocalBrowserManager {
           const body = (document.body?.innerText || '').slice(0, 1500).toLowerCase();
           const challenge =
             t.includes('just a moment') ||
+            t.includes('请稍候') ||
             t.includes('attention required') ||
             t.includes('verify you are human') ||
             body.includes('checking your browser') ||
             body.includes('verify you are human') ||
+            body.includes('验证您是否是真人') ||
+            body.includes('正在验证') ||
             !!document.querySelector('#challenge-running, .cf-turnstile, iframe[src*="challenges.cloudflare.com"]');
           return {
             url: location.href,
@@ -1429,8 +1442,11 @@ export class LocalBrowserManager {
         })()`
       );
 
+    do {
+      const state = await checkOnce();
       if (!state.challenge && state.selectorFound && state.urlMatched) {
         return {
+          status: "cleared",
           tabId: session.targetId,
           cleared: true,
           url: state.url,
@@ -1439,14 +1455,29 @@ export class LocalBrowserManager {
         };
       }
 
+      if (nonBlocking) {
+        return {
+          status: "waiting_for_human",
+          tabId: session.targetId,
+          cleared: false,
+          url: state.url,
+          title: state.title,
+          elapsedMs: Date.now() - start,
+          message:
+            (opts.reason ? `${opts.reason} — ` : "") +
+            "The tab has been focused in your local browser. Complete the verification or SSO login manually, then tell the assistant to continue.",
+        };
+      }
+
       await new Promise((r) => setTimeout(r, 1000));
-    }
+    } while (Date.now() - start < timeoutMs);
 
     const finalMeta = await this.evalExpression<{ url: string; title: string }>(
       session,
       `({ url: location.href, title: document.title })`
     );
     return {
+      status: "timed_out",
       tabId: session.targetId,
       cleared: false,
       url: finalMeta.url,

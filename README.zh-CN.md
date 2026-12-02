@@ -61,6 +61,33 @@ npx -y local-browser-mcp install
    - 一键 **启动科研隔离窗口** 或切换当前浏览器；
    - 可视化切换 **域名策略（标准 / 科研严格白名单）**、**写操作护栏（跨域确认 / 只读）** 与 **`browser_evaluate` 开关**，立即生效无需重启。
 
+### 方式四：直连 Gemini 网页版 / 手机端（Developer Mode）与多 MCP 聚合网关
+Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **无状态 Streamable HTTP（`POST /mcp`，`GET` 返回 `405`）**、**公网 HTTPS**、**OAuth 2.1（PKCE `S256` + DCR）** 及 **Tool Annotations**（`readOnlyHint` / `destructiveHint`）与 `instructions` —— `v0.6.0` 已原生内置全部能力：
+
+- **方案 A：Tailscale Funnel + 内置 OAuth 2.1（无需域名，最快速）**：
+  ```bash
+  # 1. 启动 Gemini 预设模式（无状态 Streamable HTTP + OAuth 2.1，终端会打印本地授权口令）
+  npx -y local-browser-mcp serve --gemini --public-url https://YOUR_NODE.YOUR_TAILNET.ts.net
+
+  # 2. 用 Tailscale Funnel 将 127.0.0.1:8765 暴露为公网可信 HTTPS
+  tailscale funnel 8765
+  ```
+  打开 `https://gemini.google.com/devmode` → **+ Create new** → 填入 `https://YOUR_NODE.YOUR_TAILNET.ts.net/mcp` 并按提示输入终端打印的本地口令即可完成授权（支持电脑网页版与手机 Gemini App）。
+- **方案 B：Cloudflare Named Tunnel + Cloudflare Access Managed OAuth**：
+  ```bash
+  npx -y local-browser-mcp serve --http --stateless --port 8765 \
+    --auth cloudflare-access \
+    --cf-team-domain yourteam.cloudflareaccess.com \
+    --cf-access-aud YOUR_APPLICATION_AUD
+  ```
+- **方案 C：路径路由多 MCP 聚合网关（一条隧道 + 一套 OAuth 同时接管浏览器 / 桌面 / 本地 Agent）**：
+  ```bash
+  npx -y local-browser-mcp gateway init
+  # 编辑 ~/.local-browser-mcp/gateway.json 启用其他本地 stdio MCP（如 /desktop/mcp、/agent/mcp）
+  npx -y local-browser-mcp gateway --public-url https://YOUR_HOST
+  ```
+  不同能力按路径解耦（`/browser/mcp`、`/desktop/mcp`、`/agent/mcp`），不膨胀单个应用的工具 Schema；且远程 HTTP 模式下 `browser_wait_for_human` 自动转为异步短返回（`status: "waiting_for_human"`），避免公网网关超时。
+
 ---
 
 ## 架构与生态边界
