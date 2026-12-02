@@ -191,7 +191,8 @@ export class LocalAgentBridgeManager {
   private readonly tasks = new Map<string, InternalTaskRecord>();
 
   constructor(config: AgentBridgeConfig) {
-    this.workspaceRoot = path.resolve(config.workspaceRoot);
+    const resolved = path.resolve(config.workspaceRoot);
+    this.workspaceRoot = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
     this.commandTimeoutMs = config.commandTimeoutMs ?? 30000;
     this.maxTaskRuntimeMs = config.maxTaskRuntimeMs ?? 600000;
     this.allowSensitiveFiles = Boolean(config.allowSensitiveFiles ?? false);
