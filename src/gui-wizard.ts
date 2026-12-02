@@ -290,7 +290,7 @@ function renderBrowsers(browsers, pref) {
       ? '<div class="chips">' + b.profiles.map(p => {
           const active = selected && pref.preferredProfile === p.profileDirectory;
           const label = p.email ? (p.name + ' (' + p.email + ')') : p.name;
-          return '<button class="chip ' + (active ? 'active' : '') + '" onclick="selectBrowser(\\'' + escapeHtml(b.channel) + '\\', \\'' + escapeHtml(p.profileDirectory) + '\\')">' + escapeHtml(label) + '</button>';
+          return '<button class="chip ' + (active ? 'active' : '') + '" data-action="select-browser" data-channel="' + escapeHtml(b.channel) + '" data-profile="' + escapeHtml(p.profileDirectory) + '">' + escapeHtml(label) + '</button>';
         }).join('') + '</div>'
       : '<div class="item-path">未检测到已保存的账号配置</div>';
 
@@ -305,9 +305,9 @@ function renderBrowsers(browsers, pref) {
       '<div class="item-path">直连调试页：<code>' + escapeHtml(b.inspectUrl) + '</code></div>' +
       profilesHtml +
       '<div class="item-actions">' +
-        '<button class="' + (selected ? 'btn-secondary' : 'btn-primary') + '" onclick="selectBrowser(\\'' + escapeHtml(b.channel) + '\\', \\'\\')">' + (selected ? '当前已选用' : '切换为此浏览器') + '</button>' +
-        '<button class="btn-secondary" onclick="launchBrowser(\\'' + escapeHtml(b.channel) + '\\')">启动科研隔离窗口</button>' +
-        '<button class="btn-secondary" onclick="copyText(\\'' + escapeHtml(b.inspectUrl) + '\\')">复制调试地址</button>' +
+        '<button class="' + (selected ? 'btn-secondary' : 'btn-primary') + '" data-action="select-browser" data-channel="' + escapeHtml(b.channel) + '" data-profile="">' + (selected ? '当前已选用' : '切换为此浏览器') + '</button>' +
+        '<button class="btn-secondary" data-action="launch-browser" data-channel="' + escapeHtml(b.channel) + '">启动科研隔离窗口</button>' +
+        '<button class="btn-secondary" data-action="copy-text" data-text="' + escapeHtml(b.inspectUrl) + '">复制调试地址</button>' +
       '</div>';
     list.appendChild(div);
   }
@@ -333,12 +333,27 @@ function renderClients(clients) {
       '</div>' +
       '<div class="item-path">' + escapeHtml(c.configPath) + '</div>' +
       '<div class="item-actions">' +
-        '<button class="btn-secondary" onclick="applyOne(\\'' + escapeHtml(c.id) + '\\', \\'install\\')">' + (c.configured ? '重新写入' : '启用') + '</button>' +
-        (c.configured ? '<button class="btn-danger" onclick="applyOne(\\'' + escapeHtml(c.id) + '\\', \\'uninstall\\')">卸载</button>' : '') +
+        '<button class="btn-secondary" data-action="apply-one" data-client="' + escapeHtml(c.id) + '" data-mode="install">' + (c.configured ? '重新写入' : '启用') + '</button>' +
+        (c.configured ? '<button class="btn-danger" data-action="apply-one" data-client="' + escapeHtml(c.id) + '" data-mode="uninstall">卸载</button>' : '') +
       '</div>';
     list.appendChild(div);
   }
 }
+
+document.addEventListener('click', (ev) => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest('button[data-action]') : null;
+  if (!btn) return;
+  const action = btn.getAttribute('data-action');
+  if (action === 'select-browser') {
+    selectBrowser(btn.getAttribute('data-channel') || 'auto', btn.getAttribute('data-profile') || '');
+  } else if (action === 'launch-browser') {
+    launchBrowser(btn.getAttribute('data-channel') || 'chrome');
+  } else if (action === 'copy-text') {
+    copyText(btn.getAttribute('data-text') || '');
+  } else if (action === 'apply-one') {
+    applyOne(btn.getAttribute('data-client') || '', btn.getAttribute('data-mode') || 'install');
+  }
+});
 
 async function copyText(text) {
   try {

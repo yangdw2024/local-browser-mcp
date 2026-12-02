@@ -4,7 +4,19 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.8.0";
+export const PACKAGE_VERSION = "0.8.1";
+
+const httpUrlSchema = z
+  .string()
+  .url()
+  .refine((v) => {
+    try {
+      const p = new URL(v).protocol;
+      return p === "http:" || p === "https:";
+    } catch {
+      return false;
+    }
+  }, "Only http: and https: URLs are allowed");
 
 export const SERVER_INSTRUCTIONS = [
   "local-browser-mcp connects you to the user's real local Chromium browser (Chrome/Edge/Brave) over CDP for local assistance on sessions the user has already legitimately logged into and authorized.",
@@ -64,21 +76,37 @@ export interface CreateMcpServerOptions {
   remoteHttp?: boolean;
 }
 
-export function createMcpServer(
+export interface BrowserToolSpec {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, z.ZodTypeAny>;
+  annotations: typeof READ_ONLY_LOCAL | typeof READ_ONLY_WEB | typeof WRITE_DESTRUCTIVE | typeof INTERACTIVE_NON_DESTRUCTIVE;
+  handler: (args: any) => Promise<{
+    isError?: boolean;
+    content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>;
+  }>;
+}
+
+export function buildBrowserToolSpecs(
   manager: LocalBrowserManager,
   options: CreateMcpServerOptions = {}
-): McpServer {
+): BrowserToolSpec[] {
   const isRemoteHttp = options.remoteHttp ?? Boolean(manager.config.remoteHttp);
-
-  const server = new McpServer(
-    {
-      name: "local-browser-mcp",
-      version: PACKAGE_VERSION,
+  const specs: BrowserToolSpec[] = [];
+  const registerTool = (
+    name: string,
+    meta: {
+      title: string;
+      description: string;
+      inputSchema: Record<string, z.ZodTypeAny>;
+      annotations: BrowserToolSpec["annotations"];
     },
-    {
-      instructions: SERVER_INSTRUCTIONS,
-    }
-  );
+    handler: BrowserToolSpec["handler"]
+  ) => {
+    specs.push({ name, ...meta, handler });
+  };
+  const server = { registerTool };
 
   server.registerTool(
     "browser_status",
@@ -155,7 +183,7 @@ export function createMcpServer(
       description:
         "Navigate the local browser to an allowed HTTP/HTTPS URL using the user's already-authorized session. Automatically flags if a human verification / CAPTCHA challenge is detected.",
       inputSchema: {
-        url: z.string().url().describe("Absolute URL to navigate to."),
+        url: httpUrlSchema.describe("Absolute http(s) URL to navigate to."),
         tab_id: z.string().optional().describe("Target tab id from browser_tabs. Omit to use the active tab."),
         new_tab: z.boolean().optional().describe("Open in a new tab instead of reusing the current tab."),
         wait_until: z
@@ -426,7 +454,7 @@ export function createMcpServer(
       description:
         "[Write] Download a PDF, Supporting Information (SI), dataset, or file directly through the user's already-authorized browser session and save it to disk. Guarded by domain policy and cross-origin write checks.",
       inputSchema: {
-        url: z.string().url().describe("File URL to download (e.g. publisher PDF or SI link)."),
+        url: httpUrlSchema.describe("File http(s) URL to download (e.g. publisher PDF or SI link)."),
         tab_id: z.string().optional().describe("Tab on the same origin/session to perform the authenticated fetch."),
         save_path: z
           .string()
@@ -650,9 +678,7 @@ export function createMcpServer(
           .enum(["chrome", "edge", "brave", "chromium"])
           .optional()
           .describe("Browser channel to launch (defaults to preferred or first detected browser)."),
-        start_url: z
-          .string()
-          .url()
+        start_url: httpUrlSchema
           .optional()
           .describe("Optional initial academic portal or library login URL to open."),
       },
@@ -764,11 +790,39 @@ export function createMcpServer(
     }
   );
 
+  return specs;
+}
+
+export function createMcpServer(
+  manager: LocalBrowserManager,
+  options: CreateMcpServerOptions = {}
+): McpServer {
+  const server = new McpServer(
+    {
+      name: "local-browser-mcp",
+      version: PACKAGE_VERSION,
+    },
+    {
+      instructions: SERVER_INSTRUCTIONS,
+    }
+  );
+  for (const spec of buildBrowserToolSpecs(manager, options)) {
+    server.registerTool(
+      spec.name,
+      {
+        title: spec.title,
+        description: spec.description,
+        inputSchema: spec.inputSchema,
+        annotations: spec.annotations,
+      },
+      spec.handler
+    );
+  }
   return server;
 }
 
 export function resolveHttpAuthConfig(overrides?: Partial<HttpAuthConfig>): HttpAuthConfig {
-  const rawMode = overrides?.mode ?? (process.env.LOCAL_BROWSER_AUTH_MODE as HttpAuthMode | undefined) ?? "none";
+  const rawMode = overrides?.mode ?? (process.env.LOCAL_BROWSER_AUTH_MODE as HttpAuthMode | undefined) ?? "bearer";
   const mode: HttpAuthMode =
     rawMode === "bearer" || rawMode === "oauth" || rawMode === "cloudflare-access" || rawMode === "none"
       ? rawMode

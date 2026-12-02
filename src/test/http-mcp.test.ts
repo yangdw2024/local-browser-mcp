@@ -1,21 +1,45 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runHttpServer, createDefaultConfig } from "../index.js";
+import { startHttpServer, createDefaultConfig } from "../index.js";
 
-test("Streamable HTTP MCP server handles health, initialize, and tools/list", async () => {
-  const cfg = createDefaultConfig({ port: 3899, host: "127.0.0.1" });
-  const srv = await runHttpServer(cfg);
+test("Streamable HTTP MCP server defaults to bearer auth, rejects foreign Origin, and serves tools/list", async () => {
+  const cfg = createDefaultConfig({ port: 0, host: "127.0.0.1" });
+  assert.equal(cfg.httpAuth?.mode, "bearer");
+  const handle = await startHttpServer(cfg);
   try {
-    const health = (await fetch("http://127.0.0.1:3899/health").then((r) => r.json())) as {
+    const health = (await fetch(`${handle.url}/health`).then((r) => r.json())) as {
       status: string;
+      authMode: string;
     };
     assert.equal(health.status, "ok");
+    assert.equal(health.authMode, "bearer");
 
-    const initRes = await fetch("http://127.0.0.1:3899/mcp", {
+    // Unauthenticated POST /mcp must return 401
+    const unauthRes = await fetch(handle.mcpUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: {} }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Cross-origin POST /mcp must return 403 even with Bearer token
+    const crossOriginRes = await fetch(handle.mcpUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${handle.auth.bearerToken}`,
+        origin: "https://evil.example.com",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: {} }),
+    });
+    assert.equal(crossOriginRes.status, 403);
+
+    const initRes = await fetch(handle.mcpUrl, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
+        authorization: `Bearer ${handle.auth.bearerToken}`,
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -33,11 +57,12 @@ test("Streamable HTTP MCP server handles health, initialize, and tools/list", as
     assert.ok(sid, "expected mcp-session-id header");
     await initRes.text();
 
-    const listRes = await fetch("http://127.0.0.1:3899/mcp", {
+    const listRes = await fetch(handle.mcpUrl, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
+        authorization: `Bearer ${handle.auth.bearerToken}`,
         "mcp-session-id": sid,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
@@ -54,6 +79,6 @@ test("Streamable HTTP MCP server handles health, initialize, and tools/list", as
     assert.ok(names.includes("browser_extract_links"));
     assert.ok(names.includes("browser_gemini_ask"));
   } finally {
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await handle.close();
   }
 });

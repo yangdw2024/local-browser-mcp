@@ -1599,6 +1599,7 @@ export class LocalBrowserManager {
     timeoutMs?: number;
     confirmWrite?: boolean;
   }): Promise<DownloadResult> {
+    assertHttpOrHttpsUrl(opts.url);
     const { session, url: tabUrl } = await this.getSession(opts.tabId);
     const policy = this.getEffectiveSecurityPolicy();
     const guard = evaluateWriteOperation({
@@ -1616,6 +1617,12 @@ export class LocalBrowserManager {
     const timeoutMs = opts.timeoutMs ?? 60000;
     const urlJson = JSON.stringify(opts.url);
     const defaultDir = this.getEffectivePreferences().downloadDir || this.config.downloadDir;
+    const allowedRoots = [defaultDir, this.config.downloadDir, process.cwd()];
+    const explicitSafeName = opts.filename ? sanitizeDownloadFilenameStrict(opts.filename) : undefined;
+    // Validate savePath early before hitting network
+    if (opts.savePath) {
+      resolveDownloadTargetPath(opts.savePath, defaultDir, explicitSafeName || "download.bin", allowedRoots);
+    }
 
     const fetched = await this.evalExpression<{
       ok: boolean;
@@ -1639,7 +1646,14 @@ export class LocalBrowserManager {
           if (!resp.ok) {
             return { ok: false, status: resp.status, finalUrl: resp.url, contentType: ct, contentDisposition: cd, error: 'HTTP ' + resp.status };
           }
+          const cl = Number(resp.headers.get('content-length') || 0);
+          if (cl > ${MAX_DOWNLOAD_BYTES}) {
+            return { ok: false, status: 413, finalUrl: resp.url, contentType: ct, contentDisposition: cd, error: 'File exceeds 100 MiB download limit' };
+          }
           const buf = await resp.arrayBuffer();
+          if (buf.byteLength > ${MAX_DOWNLOAD_BYTES}) {
+            return { ok: false, status: 413, finalUrl: resp.url, contentType: ct, contentDisposition: cd, error: 'File exceeds 100 MiB download limit' };
+          }
           const bytes = new Uint8Array(buf);
           const CHUNK = 0x8000;
           let binary = '';
@@ -1669,17 +1683,22 @@ export class LocalBrowserManager {
     );
 
     if (fetched.ok && fetched.base64) {
+      assertHttpOrHttpsUrl(fetched.finalUrl);
       const postCheck = evaluateUrlPolicy(fetched.finalUrl, policy);
       if (!postCheck.allowed) {
         throw new Error(`Download redirect blocked by security policy (${fetched.finalUrl}): ${postCheck.reason}`);
       }
       const buffer = Buffer.from(fetched.base64, "base64");
-      const inferredName =
-        opts.filename ||
-        extractFilenameFromDisposition(fetched.contentDisposition) ||
-        inferFilenameFromUrl(fetched.finalUrl, fetched.contentType);
+      if (buffer.length > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`Downloaded file exceeds max size limit (${MAX_DOWNLOAD_BYTES} bytes).`);
+      }
+      const inferredName = sanitizeFilename(
+        explicitSafeName ||
+          extractFilenameFromDisposition(fetched.contentDisposition) ||
+          inferFilenameFromUrl(fetched.finalUrl, fetched.contentType)
+      );
 
-      const targetPath = resolveDownloadTargetPath(opts.savePath, defaultDir, inferredName);
+      const targetPath = resolveDownloadTargetPath(opts.savePath, defaultDir, inferredName, allowedRoots);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       fs.writeFileSync(targetPath, buffer);
 
@@ -1698,7 +1717,7 @@ export class LocalBrowserManager {
     // Fallback: native CDP browser download (handles cross-origin CDN redirects / CORS blocks)
     if (fetched.status === 0 || fetched.status === 403 || fetched.status === 401) {
       try {
-        return await this.downloadViaCdp(session, opts.url, opts.savePath, defaultDir, opts.filename, timeoutMs);
+        return await this.downloadViaCdp(session, opts.url, opts.savePath, defaultDir, explicitSafeName, allowedRoots, timeoutMs);
       } catch (cdpErr) {
         throw new Error(
           `Browser fetch failed (${fetched.error ?? `HTTP ${fetched.status}`}) and CDP native download fallback failed: ${
@@ -1720,6 +1739,7 @@ export class LocalBrowserManager {
     savePath: string | undefined,
     defaultDir: string,
     explicitFilename: string | undefined,
+    allowedRoots: string[],
     timeoutMs: number
   ): Promise<DownloadResult> {
     const conn = await this.getBrowserConnection();
@@ -1816,8 +1836,12 @@ export class LocalBrowserManager {
         throw new Error("Download completed event fired but no file was found on disk");
       }
 
-      const finalName = explicitFilename || done.filename || path.basename(srcFile);
-      const targetPath = resolveDownloadTargetPath(savePath, defaultDir, finalName);
+      const finalName = sanitizeFilename(explicitFilename || done.filename || path.basename(srcFile));
+      const srcStat = fs.statSync(srcFile);
+      if (srcStat.size > MAX_DOWNLOAD_BYTES) {
+        throw new Error(`Downloaded file exceeds max size limit (${MAX_DOWNLOAD_BYTES} bytes).`);
+      }
+      const targetPath = resolveDownloadTargetPath(savePath, defaultDir, finalName, allowedRoots);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       fs.copyFileSync(srcFile, targetPath);
       const stat = fs.statSync(targetPath);
@@ -1941,27 +1965,98 @@ export class LocalBrowserManager {
   }
 }
 
-function resolveDownloadTargetPath(
+export const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
+
+export function assertHttpOrHttpsUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Only http: and https: URLs are allowed (got "${parsed.protocol}")`);
+  }
+  return parsed;
+}
+
+function realpathWithFallback(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const tail: string[] = [];
+  let cur = abs;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let base = cur;
+  try {
+    base = fs.realpathSync(cur);
+  } catch {
+    base = cur;
+  }
+  return tail.length > 0 ? path.join(base, ...tail) : base;
+}
+
+function isWithinAllowedRoot(candidate: string, allowedRoots: string[]): boolean {
+  const candReal = realpathWithFallback(candidate);
+  for (const root of allowedRoots) {
+    if (!root) continue;
+    const rootReal = realpathWithFallback(root);
+    const rel = path.relative(rootReal, candReal);
+    if (rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function sanitizeDownloadFilenameStrict(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || /[\\/\0]/.test(trimmed) || trimmed.includes("..")) {
+    throw new Error(`Invalid download filename: "${rawName}"`);
+  }
+  return sanitizeFilename(trimmed);
+}
+
+export function resolveDownloadTargetPath(
   savePath: string | undefined,
   defaultDir: string,
-  inferredName: string
+  inferredName: string,
+  allowedRoots: string[] = [defaultDir, process.cwd()]
 ): string {
+  const safeName = sanitizeFilename(inferredName);
+  const safeDefaultDir = path.resolve(defaultDir);
   if (savePath) {
-    const resolved = path.resolve(savePath);
+    const resolved = path.resolve(safeDefaultDir, savePath);
+    if (!isWithinAllowedRoot(resolved, allowedRoots)) {
+      throw new Error(
+        `Refusing to write download outside allowed directories (${allowedRoots.map((r) => path.resolve(r)).join(", ")}): ${resolved}`
+      );
+    }
     if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      return path.join(resolved, inferredName);
+      return path.join(resolved, safeName);
     }
     return resolved;
   }
-  fs.mkdirSync(defaultDir, { recursive: true });
-  return path.join(defaultDir, inferredName);
+  fs.mkdirSync(safeDefaultDir, { recursive: true });
+  const target = path.join(safeDefaultDir, safeName);
+  if (!isWithinAllowedRoot(target, allowedRoots)) {
+    throw new Error(`Resolved download path escapes allowed directory: ${target}`);
+  }
+  return target;
 }
 
 export function sanitizeFilename(name: string): string {
-  const cleaned = name
+  let cleaned = name
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
     .replace(/\s+/g, " ")
     .trim();
+  while (cleaned === "." || cleaned === ".." || cleaned.includes("..")) {
+    cleaned = cleaned.replace(/\.\./g, "_");
+    if (cleaned === "." || cleaned === "..") cleaned = "download.bin";
+  }
   return cleaned.slice(0, 180) || "download.bin";
 }
 

@@ -576,9 +576,27 @@ export interface LaunchBrowserResult {
   version: CdpVersionInfo;
 }
 
+export function assertSafeProfileDirectory(dir: string): string {
+  const trimmed = dir.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    /[\\/\0]/.test(trimmed) ||
+    trimmed.startsWith("-")
+  ) {
+    throw new Error(`Invalid browser profile directory name: "${dir}"`);
+  }
+  return trimmed;
+}
+
 export async function launchLocalBrowser(
   opts: LaunchBrowserOptions = {}
 ): Promise<LaunchBrowserResult> {
+  const safeProfileDir = opts.profileDirectory
+    ? assertSafeProfileDirectory(opts.profileDirectory)
+    : undefined;
   const requestedPort = opts.port ?? 9222;
   const requestedCdpUrl = `http://127.0.0.1:${requestedPort}`;
 
@@ -661,13 +679,14 @@ export async function launchLocalBrowser(
   fs.mkdirSync(userDataDir, { recursive: true });
 
   const args: string[] = [
+    "--remote-debugging-address=127.0.0.1",
     `--remote-debugging-port=${port}`,
     `--user-data-dir=${userDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",
   ];
-  if (opts.profileDirectory) {
-    args.push(`--profile-directory=${opts.profileDirectory}`);
+  if (safeProfileDir) {
+    args.push(`--profile-directory=${safeProfileDir}`);
   }
   if (opts.startUrl) {
     args.push(opts.startUrl);

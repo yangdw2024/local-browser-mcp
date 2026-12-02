@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       downloadDirHint: 'Optional folder path where browser_download saves PDFs / SI files when save_path is omitted.',
       saveDir: 'Save',
       savedMsg: 'Saved! Next tool call will automatically switch to this browser.',
-      directTip: 'Tip: To connect directly to your everyday browser window (keeping all logins & UBC/campus access), open {url} and check "Allow remote debugging".',
+      directTip: 'Tip: To connect directly to your everyday browser window (keeping all logins & institutional/campus access), open {url} and check "Allow remote debugging".',
       securityTitle: 'Security & Isolation (Least-Privilege)',
       securityDesc: 'High-risk sites (banking, password managers, webmail, cloud consoles, OAuth/settings) are blocked by default. Use Research Profile for cookie isolation.',
       modeLabel: 'Domain policy',
@@ -280,25 +280,36 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function createTranslator(ctx) {
+    function createTranslator(ctx, propT) {
       const bound = ctx.locale && typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : null;
       return (key) => {
         try {
+          if (typeof propT === 'function') {
+            const pVal = propT(NS + '.' + key);
+            if (pVal && pVal !== key && pVal !== NS + '.' + key) return pVal;
+          }
           if (bound) {
             const val = bound(key);
             if (val && val !== key && val !== NS + '.' + key) return val;
           }
         } catch (_) {}
-        const lang = ((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase();
+        const snap = ctx.locale && typeof ctx.locale.getSnapshot === 'function' ? ctx.locale.getSnapshot() : null;
+        const lang = ((snap && snap.active) || (typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase();
         const dict = lang.startsWith('zh') ? zh : en;
         return dict[key] || en[key] || key;
       };
     }
 
     function makeSettingsComponent(ctx) {
-      const t = createTranslator(ctx);
-
       return function LocalBrowserSettingsPage(props) {
+        const [, setLocaleTick] = useState(0);
+        useEffect(() => {
+          if (ctx.locale && typeof ctx.locale.subscribe === 'function') {
+            return ctx.locale.subscribe(() => setLocaleTick((v) => v + 1));
+          }
+          return undefined;
+        }, []);
+        const t = createTranslator(ctx, props && props.t);
         const [report, setReport] = useState(null);
         const [loading, setLoading] = useState(true);
         const [busyKey, setBusyKey] = useState(null);
@@ -311,7 +322,7 @@ window.__ModuleLoader__.load({
           setLoading(true);
           setError('');
           try {
-            const res = await fetch('/api/local-browser-mcp/status', { cache: 'no-store' });
+            const res = await fetch('api/local-browser-mcp/status', { cache: 'no-store' });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
             setReport(data);
@@ -332,7 +343,7 @@ window.__ModuleLoader__.load({
           setError('');
           setNotice('');
           try {
-            const res = await fetch('/api/local-browser-mcp/select', {
+            const res = await fetch('api/local-browser-mcp/select', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify(patch),
@@ -353,7 +364,7 @@ window.__ModuleLoader__.load({
           setError('');
           setNotice('');
           try {
-            const res = await fetch('/api/local-browser-mcp/launch', {
+            const res = await fetch('api/local-browser-mcp/launch', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ channel, profileDirectory }),

@@ -1,7 +1,16 @@
-export { LocalBrowserManager, sanitizeFilename, extractFilenameFromDisposition, inferFilenameFromUrl } from "./cdp-client.js";
+export {
+  LocalBrowserManager,
+  sanitizeFilename,
+  sanitizeDownloadFilenameStrict,
+  resolveDownloadTargetPath,
+  assertHttpOrHttpsUrl,
+  extractFilenameFromDisposition,
+  inferFilenameFromUrl,
+} from "./cdp-client.js";
 export {
   discoverBrowsers,
   launchLocalBrowser,
+  assertSafeProfileDirectory,
   probeCdpEndpoint,
   getManagedProfileDir,
   getResearchProfileDir,
@@ -67,7 +76,13 @@ export {
   wrapUntrustedText,
   sanitizeSnapshotResult,
 } from "./security.js";
-export { mountDshRoutes, apply } from "./dsh-host.js";
+export {
+  mountDshRoutes,
+  apply,
+  isAllowedDshRequest,
+  registerDshBrowserTools,
+  zodInputMapToDshParameters,
+} from "./dsh-host.js";
 export {
   LocalAgentBridgeManager,
   createAgentBridgeMcpServer,

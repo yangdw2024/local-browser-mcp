@@ -37,8 +37,61 @@ export async function runStdioServer(config: ServerConfig): Promise<void> {
   );
 }
 
+const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+class HttpPayloadError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function isHostAllowedForHttp(hostHeader: string | undefined, config: ServerConfig): boolean {
+  if (!hostHeader) return false;
+  const normalized = hostHeader.trim().toLowerCase();
+  const hostName = normalized.startsWith("[")
+    ? normalized.slice(1, normalized.indexOf("]"))
+    : normalized.split(":")[0];
+  if (isLoopbackAddress(hostName) || hostName === config.host.toLowerCase()) {
+    return true;
+  }
+  if (config.httpAuth?.publicUrl) {
+    try {
+      return new URL(config.httpAuth.publicUrl).host.toLowerCase() === normalized;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isOriginAllowedForHttp(req: http.IncomingMessage, config: ServerConfig): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (origin.startsWith("file://")) return false;
+  if (origin.startsWith("dsh-app://")) return true;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (config.httpAuth?.publicUrl) {
+    try {
+      if (new URL(config.httpAuth.publicUrl).origin.toLowerCase() === originUrl.origin.toLowerCase()) {
+        return true;
+      }
+    } catch {
+      // ignore invalid publicUrl
+    }
+  }
+  const reqHost = String(req.headers.host || "").trim().toLowerCase();
+  return Boolean(reqHost) && originUrl.host.toLowerCase() === reqHost;
+}
+
 export async function startHttpServer(config: ServerConfig): Promise<HttpServerHandle> {
-  const authCfg = config.httpAuth ?? { mode: "none" as const };
+  const authCfg = config.httpAuth ?? { mode: "bearer" as const };
   if (authCfg.mode === "none" && !isLoopbackAddress(config.host)) {
     throw new Error(
       `Refusing to bind unauthenticated HTTP MCP server to non-loopback host "${config.host}". ` +
@@ -54,6 +107,16 @@ export async function startHttpServer(config: ServerConfig): Promise<HttpServerH
   const transports = new Map<string, StreamableHTTPServerTransport>();
 
   const httpServer = http.createServer(async (req, res) => {
+    if (!isHostAllowedForHttp(req.headers.host, config)) {
+      res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Forbidden Host header" }));
+      return;
+    }
+    if (!isOriginAllowedForHttp(req, config)) {
+      res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Forbidden Origin header" }));
+      return;
+    }
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
     // Health check endpoint (no sensitive state leaked)
@@ -105,7 +168,15 @@ export async function startHttpServer(config: ServerConfig): Promise<HttpServerH
       }
 
       if (req.method === "POST") {
-        const body = await readJsonBody(req);
+        let body: unknown;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          const status = err instanceof HttpPayloadError ? err.status : 400;
+          res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Invalid request body" }));
+          return;
+        }
         const server = createMcpServer(manager, { remoteHttp });
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: undefined,
@@ -128,7 +199,15 @@ export async function startHttpServer(config: ServerConfig): Promise<HttpServerH
     const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
     if (req.method === "POST") {
-      const body = await readJsonBody(req);
+      let body: unknown;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = err instanceof HttpPayloadError ? err.status : 400;
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Invalid request body" }));
+        return;
+      }
       let transport = sessionId ? transports.get(sessionId) : undefined;
 
       if (!transport && isInitializeRequest(body)) {
@@ -227,14 +306,20 @@ export async function runHttpServer(config: ServerConfig): Promise<http.Server> 
 
 export async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    total += buf.length;
+    if (total > MAX_HTTP_BODY_BYTES) {
+      throw new HttpPayloadError(413, `Request body exceeds ${MAX_HTTP_BODY_BYTES} bytes limit`);
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw.trim()) return undefined;
   try {
     return JSON.parse(raw);
   } catch {
-    return undefined;
+    throw new HttpPayloadError(400, "Invalid JSON request body");
   }
 }

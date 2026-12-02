@@ -6,8 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { loadPreferences, savePreferences, normalizeChannel } from "../preferences.js";
-import { mountDshRoutes, type DshWebServerRoute } from "../dsh-host.js";
 import {
+  apply as applyDshHost,
+  mountDshRoutes,
+  type DshToolDefinition,
+  type DshWebServerRoute,
+} from "../dsh-host.js";
+import {
+  assertHttpOrHttpsUrl,
+  resolveDownloadTargetPath,
+  sanitizeDownloadFilenameStrict,
+} from "../cdp-client.js";
+import {
+  assertSafeProfileDirectory,
   browserMatchesChannel,
   inspectUrlForChannel,
   readDevToolsActivePort,
@@ -118,9 +129,88 @@ test("mountDshRoutes serves status and persists browser selection over HTTP", as
     assert.equal(selectBody.ok, true);
     assert.equal(selectBody.preferences.preferredChannel, "edge");
     assert.equal(selectBody.preferences.preferredProfile, "Profile 2");
+
+    // Security: block file:// origin, foreign localhost port, and text/plain POST
+    const fileOriginRes = await fetch(`${baseUrl}/api/local-browser-mcp/select`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "file://" },
+      body: JSON.stringify({ preferredChannel: "chrome" }),
+    });
+    assert.equal(fileOriginRes.status, 403);
+
+    const crossPortRes = await fetch(`${baseUrl}/api/local-browser-mcp/select`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost:9999" },
+      body: JSON.stringify({ preferredChannel: "chrome" }),
+    });
+    assert.equal(crossPortRes.status, 403);
+
+    const textPlainRes = await fetch(`${baseUrl}/api/local-browser-mcp/select`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: JSON.stringify({ preferredChannel: "chrome" }),
+    });
+    assert.equal(textPlainRes.status, 415);
+
+    const badProfileRes = await fetch(`${baseUrl}/api/local-browser-mcp/launch`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ profileDirectory: "../evil" }),
+    });
+    assert.equal(badProfileRes.status, 400);
   } finally {
     dispose();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("download path confinement, protocol check, profile validation, and DSH ctx.tools registration", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-sec-"));
+  try {
+    assert.throws(() => assertHttpOrHttpsUrl("file:///etc/passwd"), /Only http: and https:/);
+    assert.throws(() => assertHttpOrHttpsUrl("javascript:alert(1)"), /Only http: and https:/);
+    assert.doesNotThrow(() => assertHttpOrHttpsUrl("https://pubs.acs.org/doi/pdf/10.1021/test"));
+
+    assert.throws(() => sanitizeDownloadFilenameStrict("../../evil.txt"), /Invalid download filename/);
+    assert.throws(() => resolveDownloadTargetPath("/etc/passwd", tmpDir, "paper.pdf", [tmpDir]), /outside allowed/);
+    const okPath = resolveDownloadTargetPath("sub/paper.pdf", tmpDir, "paper.pdf", [tmpDir]);
+    assert.equal(okPath, path.join(tmpDir, "sub", "paper.pdf"));
+
+    assert.throws(() => assertSafeProfileDirectory("../bad"), /Invalid browser profile/);
+    assert.throws(() => assertSafeProfileDirectory("--js-flags=foo"), /Invalid browser profile/);
+    assert.equal(assertSafeProfileDirectory("Profile 18"), "Profile 18");
+
+    const registeredTools: DshToolDefinition[] = [];
+    const cleanups: Array<() => void> = [];
+    applyDshHost({
+      inject(deps, cb) {
+        if (deps.includes("tools")) {
+          const d = cb({
+            inject: () => {},
+            effect: (fn) => {
+              const c = fn();
+              if (c) cleanups.push(c);
+            },
+            tools: {
+              register(def) {
+                registeredTools.push(def);
+                return () => {};
+              },
+            },
+          });
+          if (typeof d === "function") cleanups.push(d);
+        }
+      },
+      effect: () => {},
+    });
+    assert.equal(registeredTools.length, 21);
+    for (const t of registeredTools) {
+      assert.equal(typeof t.output.render, "function");
+      assert.equal(t.parameters.type, "object");
+    }
+    for (const c of cleanups) c();
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
