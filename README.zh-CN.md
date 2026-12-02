@@ -98,6 +98,14 @@ Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **�
   ```
   或在 MCP 中单次调用 `browser_gemini_ask({ prompt })`（0 DOM 快照污染 + 基于生成状态与文本稳定的精准完成检测）。
 
+- **内置集成工作流技能（`gemini-local-control`）**：
+  整套“控制权反转总控网关 + Cloudflare/Tailscale 公网隧道避坑 + OAuth 2.1 授权联调 + Gemini Developer Mode 接入 + 1 次确定性 Recipe”已作为内置 Skill 打包进插件：
+  - **DeepSeek Harness (DSH)**：安装 `local-browser-mcp` 插件包后，自动通过 `ctx.skills` 注入全局技能目录，对话里直接提“把本地电脑接进 Gemini Developer Mode”即可自动触发！
+  - **Codex / Claude Code / Antigravity / Trae / Cursor**：一条命令即可同步安装到 `~/.dsh/skills` 和 `~/.agents/skills`：
+    ```bash
+    npx -y local-browser-mcp skill install
+    ```
+
 ---
 
 ## 架构与生态边界

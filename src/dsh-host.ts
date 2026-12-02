@@ -1,6 +1,7 @@
 import type http from "node:http";
 import { discoverBrowserEcosystem, launchLocalBrowser } from "./browser-launcher.js";
 import { normalizeChannel, normalizeProfileMode, savePreferences } from "./preferences.js";
+import { registerBundledSkillsWithDsh, type DshSkillsService } from "./skill-installer.js";
 import type { BrowserChannel, BrowserProfileMode, SecurityPolicyConfig } from "./types.js";
 
 export interface DshWebServerRoute {
@@ -17,6 +18,7 @@ export interface DshHostContext {
   inject(deps: string[], callback: (ctx: DshHostContext) => void | (() => void)): void;
   effect(callback: () => void | (() => void), label?: string): void;
   webServer?: DshWebServerService;
+  skills?: DshSkillsService;
 }
 
 function sendJson(res: http.ServerResponse, status: number, data: unknown): void {
@@ -196,6 +198,15 @@ export function apply(ctx: DshHostContext): void {
     const dispose = mountDshRoutes(scoped.webServer);
     if (typeof scoped.effect === "function") {
       scoped.effect(() => dispose, "local-browser-mcp: host routes");
+      return undefined;
+    }
+    return dispose;
+  });
+  ctx.inject(["skills"], (scoped) => {
+    if (!scoped.skills || typeof scoped.skills.registerProvider !== "function") return;
+    const dispose = registerBundledSkillsWithDsh(scoped.skills);
+    if (typeof scoped.effect === "function") {
+      scoped.effect(() => dispose, "local-browser-mcp: bundled skills");
       return undefined;
     }
     return dispose;

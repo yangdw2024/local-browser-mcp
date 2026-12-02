@@ -24,6 +24,7 @@ npm test
 - `src/gateway.ts` — Thin path-routed Multi-MCP Gateway (`/browser/mcp`, opt-in `/agent/mcp`, plus configurable local `stdio` MCP upstreams under one OAuth 2.1 gate).
 - `src/agent-bridge.ts` — Sandboxed Local Workspace Executor & Asynchronous Local CLI Agent Dispatcher (`codex`, `claude`, `shell`) for control-plane inversion (`/agent/mcp`).
 - `src/recipes/gemini.ts` — Deterministic single-call Gemini Web recipe (`browser_gemini_ask` & CLI `ask`) with zero DOM snapshot bloat and stability-based completion detection.
+- `skills/gemini-local-control/SKILL.md` & `src/skill-installer.ts` — Bundled Agent Skill auto-registered in DSH via `ctx.skills.registerProvider` and installable for Codex/Claude/Antigravity/Trae via `local-browser-mcp skill install`.
 - `src/auto-installer.ts` — Safe backup-first config merger for Codex, Antigravity, Trae / Trae CN, Claude, and Cursor.
 - `src/gui-wizard.ts` — Localhost Web Setup Wizard (`127.0.0.1`) with CSRF protection.
 - `src/dsh-host.ts` & `client/dsh-client.js` — Native DeepSeek Harness (DSH) Host HTTP bridge and `Settings → Local browser` React panel.

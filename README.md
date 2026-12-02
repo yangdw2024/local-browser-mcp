@@ -96,6 +96,14 @@ Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable
   ```
   Or call the single atomic MCP tool `browser_gemini_ask({ prompt })` (event/stability-based completion, no blind `sleep`).
 
+- **Bundled Agent Skill (`gemini-local-control`)**:
+  The complete end-to-end Control-Plane Inversion workflow (gateway startup, Cloudflare Tunnel / Tailscale Funnel exposure, OAuth 2.1 verification, Gemini Developer Mode linking, and 1-call Recipe rules) is packaged right inside `local-browser-mcp`:
+  - **DSH**: Automatically registered into the DSH skill catalog as soon as you install the `local-browser-mcp` bundle!
+  - **Codex / Claude Code / Antigravity / Trae / Cursor**: Install to `~/.dsh/skills` & `~/.agents/skills` in one command:
+    ```bash
+    npx -y local-browser-mcp skill install
+    ```
+
 ---
 
 ## Architecture & Ecosystem Boundary

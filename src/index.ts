@@ -76,9 +76,20 @@ export {
   isSensitiveFilename,
 } from "./agent-bridge.js";
 export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
+export {
+  DSH_BUNDLED_SKILL_RANK,
+  getBundledSkillsRoot,
+  parseSkillMarkdown,
+  listBundledSkills,
+  readBundledSkill,
+  resolveSkillTargetDirs,
+  installBundledSkills,
+  registerBundledSkillsWithDsh,
+} from "./skill-installer.js";
 export type * from "./types.js";
 export type * from "./auto-installer.js";
 export type * from "./gui-wizard.js";
 export type * from "./dsh-host.js";
 export type * from "./agent-bridge.js";
 export type * from "./recipes/gemini.js";
+export type * from "./skill-installer.js";

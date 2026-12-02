@@ -9,6 +9,13 @@ import { loadPreferences, normalizeChannel, normalizeProfileMode, savePreference
 import { getDefaultSecurityPolicy } from "./security.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
+import {
+  getBundledSkillsRoot,
+  installBundledSkills,
+  listBundledSkills,
+  readBundledSkill,
+  type SkillInstallTarget,
+} from "./skill-installer.js";
 import { createDefaultConfig, PACKAGE_VERSION, resolveHttpAuthConfig } from "./mcp-server.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import {
@@ -77,6 +84,7 @@ COMMANDS:
   serve       Start the MCP server (default command when omitted)
   gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + /agent/mcp + upstreams)
   ask         Query logged-in Gemini Web in 1 deterministic call with 0 local LLM tokens
+  skill       List, inspect, or install bundled agent skills (gemini-local-control)
   setup       Print copy-paste MCP config snippets for all supported agents (incl. Gemini)
 
 OPTIONS (select):
@@ -139,6 +147,12 @@ OPTIONS (gateway):
 
 OPTIONS (ask):
   local-browser-mcp ask "<prompt>" [--reuse] [--close] [--timeout 90000] [--json]
+
+OPTIONS (skill):
+  local-browser-mcp skill list
+  local-browser-mcp skill install [--target dsh|agents|all]
+  local-browser-mcp skill show [gemini-local-control]
+  local-browser-mcp skill path
 
 EXAMPLES:
   local-browser-mcp ui
@@ -404,6 +418,72 @@ async function main(): Promise<void> {
         downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
       })
     );
+    return;
+  }
+
+  if (command === "skill") {
+    const sub = positional[1] ?? "list";
+
+    if (sub === "path") {
+      console.log(getBundledSkillsRoot());
+      return;
+    }
+
+    if (sub === "list") {
+      const skills = listBundledSkills();
+      console.log(
+        JSON.stringify(
+          {
+            skillsRoot: getBundledSkillsRoot(),
+            skills: skills.map((s) => ({
+              name: s.name,
+              description: s.description,
+              filePath: s.filePath,
+            })),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    if (sub === "show") {
+      const targetName = positional[2] || "gemini-local-control";
+      const doc = readBundledSkill(targetName);
+      if (!doc) {
+        console.error(`Bundled skill "${targetName}" not found.`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(doc.content);
+      return;
+    }
+
+    if (sub === "install") {
+      const rawTarget = typeof flags.target === "string" ? flags.target : "all";
+      if (rawTarget !== "dsh" && rawTarget !== "agents" && rawTarget !== "all") {
+        console.error(`Invalid --target "${rawTarget}". Supported: dsh, agents, all`);
+        process.exitCode = 1;
+        return;
+      }
+      const installed = installBundledSkills({ target: rawTarget as SkillInstallTarget });
+      console.log(
+        JSON.stringify(
+          {
+            status: "installed",
+            target: rawTarget,
+            installed,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    console.error(`Unknown skill subcommand "${sub}". Supported: list, install, show, path`);
+    process.exitCode = 1;
     return;
   }
 
