@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.7.1";
+export const PACKAGE_VERSION = "0.7.2";
 
 export const SERVER_INSTRUCTIONS = [
   "local-browser-mcp connects you to the user's real local Chromium browser (Chrome/Edge/Brave) over CDP for local assistance on sessions the user has already legitimately logged into and authorized.",

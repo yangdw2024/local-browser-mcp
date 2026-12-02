@@ -471,7 +471,9 @@ export class HttpAuthController {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
       "x-frame-options": "DENY",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+      // Omit form-action: Chromium enforces form-action across the entire 302 redirect chain
+      // (e.g. oauth-redirect.googleusercontent.com -> myaccount.google.com -> gemini.google.com).
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     });
     res.end(html);
   }
