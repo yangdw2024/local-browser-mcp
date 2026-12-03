@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import {
+  assertSafeProfileDirectory,
   browserMatchesChannel,
   buildRecoveryGuidance,
   discoverBrowserEcosystem,
@@ -582,6 +583,14 @@ export class LocalBrowserManager {
     browser: string;
     profileMode: "research";
   }> {
+    if (opts.startUrl) {
+      assertHttpOrHttpsUrl(opts.startUrl);
+      const urlGuard = evaluateUrlPolicy(opts.startUrl, this.getEffectiveSecurityPolicy());
+      if (!urlGuard.allowed) {
+        throw new Error(urlGuard.reason ?? `Blocked start_url by security policy: ${opts.startUrl}`);
+      }
+    }
+
     const prefs = this.getEffectivePreferences();
     const targetChannel =
       opts.channel ??
@@ -618,19 +627,16 @@ export class LocalBrowserManager {
     channel: BrowserPreferenceChannel;
     profileDirectory?: string;
     profileMode?: BrowserProfileMode;
-    downloadDir?: string;
   }): Promise<{ preferences: UserPreferences; ecosystem: BrowserEcosystemReport }> {
     const patch: Partial<UserPreferences> = {
       preferredChannel: opts.channel,
     };
     if ("profileDirectory" in opts) {
-      patch.preferredProfile = opts.profileDirectory;
+      const rawProf = typeof opts.profileDirectory === "string" ? opts.profileDirectory.trim() : "";
+      patch.preferredProfile = rawProf ? assertSafeProfileDirectory(rawProf) : "";
     }
     if (opts.profileMode) {
       patch.profileMode = opts.profileMode;
-    }
-    if ("downloadDir" in opts) {
-      patch.downloadDir = opts.downloadDir;
     }
     const preferences = savePreferences(patch, this.config.preferencesPath);
     this.resetConnection();
@@ -1980,11 +1986,30 @@ export function assertHttpOrHttpsUrl(rawUrl: string): URL {
   return parsed;
 }
 
-function realpathWithFallback(targetPath: string): string {
+function realpathWithFallback(targetPath: string, depth = 0): string {
+  if (depth > 16) {
+    throw new Error(`Too many symlink levels resolving path: ${targetPath}`);
+  }
   const abs = path.resolve(targetPath);
   const tail: string[] = [];
   let cur = abs;
-  while (!fs.existsSync(cur)) {
+  while (true) {
+    let lst: fs.Stats | null = null;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch {
+      lst = null;
+    }
+    if (lst) {
+      if (lst.isSymbolicLink() && !fs.existsSync(cur)) {
+        // Dangling symlink: resolve its link target explicitly instead of walking past it
+        const linkTarget = fs.readlinkSync(cur);
+        const resolvedTarget = path.resolve(path.dirname(cur), linkTarget);
+        const resolvedBase = realpathWithFallback(resolvedTarget, depth + 1);
+        return tail.length > 0 ? path.join(resolvedBase, ...tail) : resolvedBase;
+      }
+      if (fs.existsSync(cur)) break;
+    }
     const parent = path.dirname(cur);
     if (parent === cur) break;
     tail.unshift(path.basename(cur));

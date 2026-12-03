@@ -1,2 +1,12 @@
-scripts/** linguist-generated
-docs/** linguist-documentation
+* text=auto eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.cjs text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.svg text eol=lf
+*.sh text eol=lf
+*.command text eol=lf

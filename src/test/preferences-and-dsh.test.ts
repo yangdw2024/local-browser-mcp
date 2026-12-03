@@ -8,10 +8,16 @@ import type { AddressInfo } from "node:net";
 import { loadPreferences, savePreferences, normalizeChannel } from "../preferences.js";
 import {
   apply as applyDshHost,
+  isAllowedDshRequest,
+  isLoopbackHostHeader,
   mountDshRoutes,
+  registerDshBrowserTools,
   type DshToolDefinition,
   type DshWebServerRoute,
 } from "../dsh-host.js";
+import { LocalBrowserManager } from "../cdp-client.js";
+import { createDefaultConfig, resolveHttpAuthConfig } from "../mcp-server.js";
+import { isLoopbackAddress } from "../oauth.js";
 import {
   assertHttpOrHttpsUrl,
   resolveDownloadTargetPath,
@@ -209,8 +215,124 @@ test("download path confinement, protocol check, profile validation, and DSH ctx
       assert.equal(typeof t.output.render, "function");
       assert.equal(t.parameters.type, "object");
     }
+    const selectTool = registeredTools.find((t) => t.name === "browser_select");
+    assert.ok(selectTool);
+    const props = (selectTool.parameters as { properties?: Record<string, unknown> }).properties || {};
+    assert.equal("download_dir" in props, false);
+
     for (const c of cleanups) c();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("DSH host request guard, loopback regex, fail-closed auth mode, and image admission", async () => {
+  // 1. Strict loopback host/address validation
+  assert.equal(isLoopbackHostHeader(undefined), false);
+  assert.equal(isLoopbackHostHeader(""), false);
+  assert.equal(isLoopbackHostHeader("::1.evil.com:3000"), false);
+  assert.equal(isLoopbackHostHeader("127.evil.com:3000"), false);
+  assert.equal(isLoopbackHostHeader("127.0.0.1:3000"), true);
+  assert.equal(isLoopbackHostHeader("[::1]:3000"), true);
+  assert.equal(isLoopbackAddress("127.evil.com"), false);
+  assert.equal(isLoopbackAddress("127.0.0.1"), true);
+
+  // 2. LAN/Tailscale GET /status without Origin succeeds, while cross-site & non-loopback POST without Origin fail
+  assert.equal(
+    isAllowedDshRequest(
+      { method: "GET", headers: { host: "192.168.1.50:3000", "sec-fetch-site": "same-origin" } } as unknown as http.IncomingMessage,
+      { allowSameOriginGet: true }
+    ).ok,
+    true
+  );
+  assert.equal(
+    isAllowedDshRequest(
+      { method: "GET", headers: { host: "192.168.1.50:3000", "sec-fetch-site": "cross-site" } } as unknown as http.IncomingMessage,
+      { allowSameOriginGet: true }
+    ).ok,
+    false
+  );
+  assert.equal(
+    isAllowedDshRequest(
+      { method: "POST", headers: { host: "192.168.1.50:3000", "content-type": "application/json" } } as unknown as http.IncomingMessage,
+      { requireJsonContentType: true }
+    ).ok,
+    false
+  );
+
+  // 3. Unknown HTTP auth mode fails closed instead of falling back to "none"
+  assert.throws(() => resolveHttpAuthConfig({ mode: "Bearer" as unknown as "bearer" }), /Invalid HTTP auth mode/);
+
+  // 4. browser_screenshot admits image via ctx.get('attachments') + llm, or degrades to text when unsupported
+  const manager = new LocalBrowserManager(createDefaultConfig({ autoLaunch: false }));
+  (manager as unknown as { screenshot: () => Promise<{ tabId: string; mimeType: string; dataBase64: string }> }).screenshot =
+    async () => ({
+      tabId: "tab-1",
+      mimeType: "image/png",
+      dataBase64: Buffer.from("fake-png").toString("base64"),
+    });
+
+  const visionTools: DshToolDefinition[] = [];
+  const disposeVision = registerDshBrowserTools(
+    {
+      register(def) {
+        visionTools.push(def);
+        return () => {};
+      },
+    },
+    manager,
+    {
+      get(name) {
+        if (name === "attachments") {
+          return { saveImages: async () => [{ attachmentId: "att-123", mediaType: "image/png" }] };
+        }
+        if (name === "llm") {
+          return { resolveModelInfo: async () => ({ inputModalities: ["text", "image"] }) };
+        }
+        return undefined;
+      },
+    }
+  );
+  const shotTool = visionTools.find((t) => t.name === "browser_screenshot");
+  assert.ok(shotTool);
+  const okOut = (await shotTool.execute({}, {
+    agent: { options: { provider: "openai", model: "gpt-4o" } },
+  })) as { content: Array<Record<string, unknown>> };
+  assert.deepEqual(okOut.content[0], {
+    type: "image",
+    attachment: { attachmentId: "att-123", mediaType: "image/png" },
+  });
+  assert.equal("data" in okOut.content[0], false);
+  disposeVision();
+
+  const textOnlyTools: DshToolDefinition[] = [];
+  const disposeText = registerDshBrowserTools(
+    {
+      register(def) {
+        textOnlyTools.push(def);
+        return () => {};
+      },
+    },
+    manager,
+    {
+      get(name) {
+        if (name === "attachments") return { saveImages: async () => [] };
+        if (name === "llm") return { resolveModelInfo: async () => ({ inputModalities: ["text"] }) };
+        return undefined;
+      },
+    }
+  );
+  const degradedOut = (await textOnlyTools.find((t) => t.name === "browser_screenshot")!.execute({}, {
+    agent: { options: { provider: "deepseek", model: "deepseek-chat" } },
+  })) as { content: Array<Record<string, unknown>> };
+  assert.equal(degradedOut.content[0].type, "text");
+  assert.match(String(degradedOut.content[0].text), /does not declare image input/);
+  disposeText();
+
+  // 5. selectBrowser rejects unsafe profileDirectory
+  await assert.rejects(
+    () => manager.selectBrowser({ channel: "auto", profileDirectory: "../evil" }),
+    /Invalid browser profile/
+  );
+  manager.dispose();
 });

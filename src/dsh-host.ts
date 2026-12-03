@@ -39,6 +39,7 @@ export interface DshToolsService {
 export interface DshHostContext {
   inject(deps: string[], callback: (ctx: DshHostContext) => void | (() => void)): void;
   effect(callback: () => void | (() => void), label?: string): void;
+  get?: (name: string) => unknown;
   webServer?: DshWebServerService;
   skills?: DshSkillsService;
   tools?: DshToolsService;
@@ -52,19 +53,28 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
   res.end(JSON.stringify(data));
 }
 
-function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return true;
-  const hostOnly = hostHeader.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  const name = hostOnly.startsWith("::1")
-    ? "::1"
-    : hostOnly.split(":")[0];
-  return name === "127.0.0.1" || name === "localhost" || name === "::1";
+export function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return false;
+  if (trimmed === "::1" || /^\[::1\](?::\d{1,5})?$/.test(trimmed)) return true;
+  if ((trimmed.match(/:/g) || []).length > 1) return false;
+  const name = trimmed.split(":")[0];
+  if (name === "localhost") return true;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(
+    name
+  );
 }
 
 export function isAllowedDshRequest(
   req: http.IncomingMessage,
-  opts: { requireJsonContentType?: boolean } = {}
+  opts: { requireJsonContentType?: boolean; allowSameOriginGet?: boolean } = {}
 ): { ok: true } | { ok: false; status: number; error: string } {
+  const hostHeader = String(req.headers.host || "").trim().toLowerCase();
+  if (!hostHeader) {
+    return { ok: false, status: 403, error: "Missing Host header" };
+  }
+
   const secFetchSite = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
   if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
     return { ok: false, status: 403, error: `Forbidden cross-site request (${secFetchSite})` };
@@ -82,12 +92,11 @@ export function isAllowedDshRequest(
       } catch {
         return { ok: false, status: 403, error: "Malformed Origin header" };
       }
-      const hostHeader = String(req.headers.host || "").trim().toLowerCase();
-      if (!hostHeader || originHost !== hostHeader) {
+      if (originHost !== hostHeader) {
         return { ok: false, status: 403, error: "Forbidden cross-origin request" };
       }
     }
-  } else if (!isLoopbackHostHeader(req.headers.host)) {
+  } else if (!(opts.allowSameOriginGet && req.method === "GET") && !isLoopbackHostHeader(hostHeader)) {
     return { ok: false, status: 403, error: "Forbidden non-loopback host without Origin" };
   }
 
@@ -191,9 +200,143 @@ export function zodInputMapToDshParameters(
   };
 }
 
+const ALLOWED_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+interface DshAttachmentsServiceLike {
+  saveImages(images: Array<{ data: Buffer; mediaType: string }>): Promise<unknown[]>;
+}
+
+interface DshLlmServiceLike {
+  resolveModelInfo(
+    provider: string,
+    model: string,
+    signal?: AbortSignal
+  ): Promise<{ inputModalities?: string[] }>;
+}
+
+interface DshExecLike {
+  signal?: AbortSignal;
+  agent?: {
+    options?: { provider?: string; model?: string };
+    session?: { requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined };
+  };
+}
+
+async function admitToolContentForDsh(
+  ctx: Pick<DshHostContext, "get"> | undefined,
+  exec: unknown,
+  content: unknown[]
+): Promise<unknown[]> {
+  const hasImages = content.some(
+    (b) => b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+  );
+  if (!hasImages) return content;
+
+  const fallbackText = (block: Record<string, unknown>, reason: string) => ({
+    type: "text",
+    text: `[image unavailable: ${typeof block.mimeType === "string" ? block.mimeType : "unknown media type"}; ${reason}]`,
+  });
+
+  const decoded: Array<{ data: Buffer; mediaType: string }> = [];
+  const imageIndexes: number[] = [];
+  for (const [idx, raw] of content.entries()) {
+    if (!raw || typeof raw !== "object") continue;
+    const block = raw as Record<string, unknown>;
+    if (block.type !== "image") continue;
+    imageIndexes.push(idx);
+    const mimeType = typeof block.mimeType === "string" ? block.mimeType : "";
+    const dataStr = typeof block.data === "string" ? block.data : "";
+    if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType) || !dataStr) {
+      return content.map((b) =>
+        b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+          ? fallbackText(b as Record<string, unknown>, "unsupported or empty image block")
+          : b
+      );
+    }
+    try {
+      decoded.push({ data: Buffer.from(dataStr, "base64"), mediaType: mimeType });
+    } catch {
+      return content.map((b) =>
+        b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+          ? fallbackText(b as Record<string, unknown>, "invalid base64 payload")
+          : b
+      );
+    }
+  }
+
+  let attachments: DshAttachmentsServiceLike | undefined;
+  let llm: DshLlmServiceLike | undefined;
+  try {
+    attachments = ctx?.get?.("attachments") as DshAttachmentsServiceLike | undefined;
+    llm = ctx?.get?.("llm") as DshLlmServiceLike | undefined;
+  } catch {
+    attachments = undefined;
+    llm = undefined;
+  }
+
+  if (!attachments || typeof attachments.saveImages !== "function") {
+    return content.map((b) =>
+      b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+        ? fallbackText(b as Record<string, unknown>, "no attachment store is mounted")
+        : b
+    );
+  }
+
+  const execTyped = (exec && typeof exec === "object" ? exec : {}) as DshExecLike;
+  const routed = execTyped.agent?.session?.requestHeader?.()?.config;
+  const provider = routed?.provider ?? execTyped.agent?.options?.provider;
+  const model = routed?.model ?? execTyped.agent?.options?.model;
+
+  if (!llm || typeof llm.resolveModelInfo !== "function" || !provider || !model) {
+    return content.map((b) =>
+      b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+        ? fallbackText(b as Record<string, unknown>, "current model route could not be resolved")
+        : b
+    );
+  }
+
+  try {
+    const info = await llm.resolveModelInfo(provider, model, execTyped.signal);
+    if (!Array.isArray(info?.inputModalities) || !info.inputModalities.includes("image")) {
+      return content.map((b) =>
+        b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+          ? fallbackText(b as Record<string, unknown>, `model "${model}" does not declare image input`)
+          : b
+      );
+    }
+    if (execTyped.signal?.aborted) {
+      return content.map((b) =>
+        b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+          ? fallbackText(b as Record<string, unknown>, "tool call was canceled before image storage")
+          : b
+      );
+    }
+    const refs = await attachments.saveImages(decoded);
+    const byIndex = new Map(imageIndexes.map((idx, offset) => [idx, refs[offset]]));
+    return content.map((b, idx) => {
+      if (b && typeof b === "object" && (b as { type?: unknown }).type === "image") {
+        const attachment = byIndex.get(idx);
+        if (attachment !== undefined) {
+          return { type: "image", attachment };
+        }
+        return fallbackText(b as Record<string, unknown>, "attachment admission returned no ref");
+      }
+      return b;
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "image admission rejected";
+    return content.map((b) =>
+      b && typeof b === "object" && (b as { type?: unknown }).type === "image"
+        ? fallbackText(b as Record<string, unknown>, reason)
+        : b
+    );
+  }
+}
+
 export function registerDshBrowserTools(
   toolsService: DshToolsService,
-  manager: LocalBrowserManager
+  manager: LocalBrowserManager,
+  ctx?: Pick<DshHostContext, "get">
 ): () => void {
   const specs = buildBrowserToolSpecs(manager, { remoteHttp: false });
   const disposers: Array<() => void> = [];
@@ -212,14 +355,17 @@ export function registerDshBrowserTools(
           return Array.isArray(out?.content) ? out.content : [{ type: "text", text: JSON.stringify(value) }];
         },
       },
-      execute: async (rawArgs) => {
+      execute: async (rawArgs, exec) => {
         const parsed = zodObj.parse(rawArgs && typeof rawArgs === "object" ? rawArgs : {});
         const result = await spec.handler(parsed);
         if (result.isError) {
           const first = result.content.find((c) => c.type === "text");
           throw new Error(first && first.type === "text" ? first.text : "Browser tool execution failed");
         }
-        return result;
+        const admittedContent = Array.isArray(result.content)
+          ? await admitToolContentForDsh(ctx, exec, result.content)
+          : result.content;
+        return { ...result, content: admittedContent };
       },
     });
     disposers.push(dispose);
@@ -247,7 +393,7 @@ export function mountDshRoutes(
       kind: "exact",
       path: "/api/local-browser-mcp/status",
       handler: async (req, res) => {
-        const guard = isAllowedDshRequest(req);
+        const guard = isAllowedDshRequest(req, { allowSameOriginGet: true });
         if (!guard.ok) {
           sendJson(res, guard.status, { error: guard.error });
           return;
@@ -395,10 +541,10 @@ export function apply(ctx: DshHostContext): void {
   ctx.inject(["tools"], (scoped) => {
     if (!scoped.tools || typeof scoped.tools.register !== "function") return;
     const manager = new LocalBrowserManager({
-      ...createDefaultConfig({ autoLaunch: true }),
+      ...createDefaultConfig({ autoLaunch: false }),
       remoteHttp: false,
     });
-    const disposeTools = registerDshBrowserTools(scoped.tools, manager);
+    const disposeTools = registerDshBrowserTools(scoped.tools, manager, scoped);
     const cleanup = () => {
       disposeTools();
       manager.dispose();

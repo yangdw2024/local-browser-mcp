@@ -17,7 +17,12 @@ import { createAgentBridgeMcpServer, LocalAgentBridgeManager } from "./agent-bri
 import { LocalBrowserManager } from "./cdp-client.js";
 import { createDefaultConfig, createMcpServer, PACKAGE_VERSION } from "./mcp-server.js";
 import { HttpAuthController, isLoopbackAddress } from "./oauth.js";
-import { readJsonBody } from "./transports.js";
+import {
+  HttpPayloadError,
+  isHostAllowedForHttp,
+  isOriginAllowedForHttp,
+  readJsonBody,
+} from "./transports.js";
 import type { GatewayConfig, GatewayUpstreamConfig, ServerConfig } from "./types.js";
 
 const ROUTE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -244,127 +249,155 @@ export async function startMcpGateway(
     exposedRoutes.push(`/${slug}/mcp`);
   }
 
+  const hostCheckConfig = { host: gatewayConfig.host, httpAuth: { ...gatewayConfig.auth, publicUrl: gatewayConfig.auth.publicUrl ?? gatewayConfig.publicUrl } };
+
   const httpServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    try {
+      if (!isHostAllowedForHttp(req.headers.host, hostCheckConfig)) {
+        res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Forbidden Host header" }));
+        return;
+      }
+      if (!isOriginAllowedForHttp(req, hostCheckConfig)) {
+        res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Forbidden Origin header" }));
+        return;
+      }
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
 
-    if (url.pathname === "/health" && req.method === "GET") {
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({
-          status: "ok",
-          mode: "gateway-stateless",
-          authMode: auth.mode,
-          routes: exposedRoutes,
-        })
-      );
-      return;
-    }
+      if (url.pathname === "/health" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            status: "ok",
+            mode: "gateway-stateless",
+            authMode: auth.mode,
+            routes: exposedRoutes,
+          })
+        );
+        return;
+      }
 
-    if (await auth.handleAuthRequest(req, res, url)) {
-      return;
-    }
+      if (await auth.handleAuthRequest(req, res, url)) {
+        return;
+      }
 
-    const normalizedPath = url.pathname.replace(/\/+$/, "") || "/";
+      const normalizedPath = url.pathname.replace(/\/+$/, "") || "/";
 
-    // Authenticated route discovery endpoint
-    if (normalizedPath === "/gateway/routes" && req.method === "GET") {
+      // Authenticated route discovery endpoint
+      if (normalizedPath === "/gateway/routes" && req.method === "GET") {
+        const verification = await auth.verifyRequest(req);
+        if (!verification.authorized) {
+          auth.sendUnauthorized(req, res, verification.reason);
+          return;
+        }
+        const issuer = auth.resolveIssuer(req);
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(
+          JSON.stringify({
+            routes: exposedRoutes.map((r) => ({ path: r, url: `${issuer}${r}` })),
+          })
+        );
+        return;
+      }
+
+      // Match /mcp, /browser/mcp, /agent/mcp, or /<slug>/mcp
+      let targetKind: "browser" | "agent" | "upstream" | null = null;
+      let upstreamProxy: StdioUpstreamProxy | undefined;
+
+      if (mountBrowser && (normalizedPath === "/mcp" || normalizedPath === "/browser/mcp")) {
+        targetKind = "browser";
+      } else if (mountAgent && normalizedPath === "/agent/mcp") {
+        targetKind = "agent";
+      } else if (normalizedPath.endsWith("/mcp")) {
+        const parts = normalizedPath.split("/").filter(Boolean);
+        if (parts.length === 2 && parts[1] === "mcp") {
+          upstreamProxy = upstreams.get(parts[0]);
+          if (upstreamProxy) {
+            targetKind = "upstream";
+          }
+        }
+      }
+
+      if (!targetKind) {
+        res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Unknown MCP route", availableRoutes: exposedRoutes }));
+        return;
+      }
+
       const verification = await auth.verifyRequest(req);
       if (!verification.authorized) {
         auth.sendUnauthorized(req, res, verification.reason);
         return;
       }
-      const issuer = auth.resolveIssuer(req);
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(
-        JSON.stringify({
-          routes: exposedRoutes.map((r) => ({ path: r, url: `${issuer}${r}` })),
-        })
-      );
-      return;
-    }
 
-    // Match /mcp, /browser/mcp, /agent/mcp, or /<slug>/mcp
-    let targetKind: "browser" | "agent" | "upstream" | null = null;
-    let upstreamProxy: StdioUpstreamProxy | undefined;
-
-    if (mountBrowser && (normalizedPath === "/mcp" || normalizedPath === "/browser/mcp")) {
-      targetKind = "browser";
-    } else if (mountAgent && normalizedPath === "/agent/mcp") {
-      targetKind = "agent";
-    } else if (normalizedPath.endsWith("/mcp")) {
-      const parts = normalizedPath.split("/").filter(Boolean);
-      if (parts.length === 2 && parts[1] === "mcp") {
-        upstreamProxy = upstreams.get(parts[0]);
-        if (upstreamProxy) {
-          targetKind = "upstream";
-        }
+      if (req.method === "GET") {
+        res.writeHead(405, { Allow: "POST", "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Method Not Allowed: stateless MCP gateway accepts POST" }));
+        return;
       }
-    }
 
-    if (!targetKind) {
-      res.writeHead(404, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: "Unknown MCP route", availableRoutes: exposedRoutes }));
-      return;
-    }
+      if (req.method === "DELETE") {
+        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
 
-    const verification = await auth.verifyRequest(req);
-    if (!verification.authorized) {
-      auth.sendUnauthorized(req, res, verification.reason);
-      return;
-    }
+      if (req.method !== "POST") {
+        res.writeHead(405, { Allow: "POST" });
+        res.end();
+        return;
+      }
 
-    if (req.method === "GET") {
-      res.writeHead(405, { Allow: "POST", "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ error: "Method Not Allowed: stateless MCP gateway accepts POST" }));
-      return;
-    }
+      let body: unknown;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = err instanceof HttpPayloadError ? err.status : 400;
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Invalid request body" }));
+        return;
+      }
 
-    if (req.method === "DELETE") {
-      res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
-    if (req.method !== "POST") {
-      res.writeHead(405, { Allow: "POST" });
-      res.end();
-      return;
-    }
+      if (targetKind === "browser" && browserManager) {
+        const server = createMcpServer(browserManager, { remoteHttp: true });
+        res.on("close", () => {
+          transport.close().catch(() => {});
+          server.close().catch(() => {});
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, body);
+        return;
+      }
 
-    const body = await readJsonBody(req);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      if (targetKind === "agent" && agentBridge) {
+        const server = createAgentBridgeMcpServer(agentBridge);
+        res.on("close", () => {
+          transport.close().catch(() => {});
+          server.close().catch(() => {});
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, body);
+        return;
+      }
 
-    if (targetKind === "browser" && browserManager) {
-      const server = createMcpServer(browserManager, { remoteHttp: true });
-      res.on("close", () => {
-        transport.close().catch(() => {});
-        server.close().catch(() => {});
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
-      return;
-    }
-
-    if (targetKind === "agent" && agentBridge) {
-      const server = createAgentBridgeMcpServer(agentBridge);
-      res.on("close", () => {
-        transport.close().catch(() => {});
-        server.close().catch(() => {});
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
-      return;
-    }
-
-    if (targetKind === "upstream" && upstreamProxy) {
-      const proxyServer = upstreamProxy.createProxyServer();
-      res.on("close", () => {
-        transport.close().catch(() => {});
-        proxyServer.close().catch(() => {});
-      });
-      await proxyServer.connect(transport);
-      await transport.handleRequest(req, res, body);
-      return;
+      if (targetKind === "upstream" && upstreamProxy) {
+        const proxyServer = upstreamProxy.createProxyServer();
+        res.on("close", () => {
+          transport.close().catch(() => {});
+          proxyServer.close().catch(() => {});
+        });
+        await proxyServer.connect(transport);
+        await transport.handleRequest(req, res, body);
+        return;
+      }
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal gateway error" }));
+      }
     }
   });
 

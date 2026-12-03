@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { startHttpServer, createDefaultConfig } from "../index.js";
+import { startHttpServer, startMcpGateway, createDefaultConfig } from "../index.js";
 
 test("Streamable HTTP MCP server defaults to bearer auth, rejects foreign Origin, and serves tools/list", async () => {
   const cfg = createDefaultConfig({ port: 0, host: "127.0.0.1" });
@@ -80,5 +80,41 @@ test("Streamable HTTP MCP server defaults to bearer auth, rejects foreign Origin
     assert.ok(names.includes("browser_gemini_ask"));
   } finally {
     await handle.close();
+  }
+});
+
+test("MCP Gateway enforces Host/Origin checks and handles invalid JSON without crashing", async () => {
+  const gw = await startMcpGateway({
+    host: "127.0.0.1",
+    port: 0,
+    auth: { mode: "bearer", bearerToken: "test-gw-token" },
+    mountBrowser: true,
+    mountAgent: false,
+    upstreams: [],
+  });
+  try {
+    const baseUrl = gw.url;
+    const badOrigin = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer test-gw-token",
+        origin: "https://evil.example.com",
+      },
+      body: "{}",
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const badJson = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer test-gw-token",
+      },
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+  } finally {
+    await gw.close();
   }
 });

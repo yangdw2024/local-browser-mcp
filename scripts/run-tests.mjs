@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const testDir = path.resolve("dist", "test");
+const testDir = path.resolve("dist-test", "test");
 const files = fs
   .readdirSync(testDir)
   .filter((f) => f.endsWith(".test.js"))

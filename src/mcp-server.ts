@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.8.1";
+export const PACKAGE_VERSION = "0.8.2";
 
 const httpUrlSchema = z
   .string()
@@ -632,10 +632,6 @@ export function buildBrowserToolSpecs(
           .string()
           .optional()
           .describe("Optional browser profile directory name (e.g. 'Default', 'Profile 18')."),
-        download_dir: z
-          .string()
-          .optional()
-          .describe("Optional persistent default download directory."),
       },
       annotations: INTERACTIVE_NON_DESTRUCTIVE,
     },
@@ -645,7 +641,6 @@ export function buildBrowserToolSpecs(
           channel: args.channel,
           profileMode: args.profile_mode,
           profileDirectory: args.profile_directory,
-          downloadDir: args.download_dir,
         });
         return okJson({
           saved: true,
@@ -822,11 +817,13 @@ export function createMcpServer(
 }
 
 export function resolveHttpAuthConfig(overrides?: Partial<HttpAuthConfig>): HttpAuthConfig {
-  const rawMode = overrides?.mode ?? (process.env.LOCAL_BROWSER_AUTH_MODE as HttpAuthMode | undefined) ?? "bearer";
-  const mode: HttpAuthMode =
-    rawMode === "bearer" || rawMode === "oauth" || rawMode === "cloudflare-access" || rawMode === "none"
-      ? rawMode
-      : "none";
+  const rawMode = String(overrides?.mode ?? process.env.LOCAL_BROWSER_AUTH_MODE ?? "bearer").trim();
+  if (rawMode !== "bearer" && rawMode !== "oauth" && rawMode !== "cloudflare-access" && rawMode !== "none") {
+    throw new Error(
+      `Invalid HTTP auth mode "${rawMode}". Expected one of: bearer, oauth, cloudflare-access, none.`
+    );
+  }
+  const mode: HttpAuthMode = rawMode;
 
   return {
     mode,

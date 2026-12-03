@@ -39,7 +39,7 @@ export async function runStdioServer(config: ServerConfig): Promise<void> {
 
 const MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 
-class HttpPayloadError extends Error {
+export class HttpPayloadError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
     super(message);
@@ -47,12 +47,26 @@ class HttpPayloadError extends Error {
   }
 }
 
-function isHostAllowedForHttp(hostHeader: string | undefined, config: ServerConfig): boolean {
+export function isHostAllowedForHttp(
+  hostHeader: string | undefined,
+  config: Pick<ServerConfig, "host" | "httpAuth">
+): boolean {
   if (!hostHeader) return false;
   const normalized = hostHeader.trim().toLowerCase();
-  const hostName = normalized.startsWith("[")
-    ? normalized.slice(1, normalized.indexOf("]"))
-    : normalized.split(":")[0];
+  if (!normalized) return false;
+  let hostName: string;
+  if (normalized.startsWith("[")) {
+    const closeIdx = normalized.indexOf("]");
+    if (closeIdx === -1) return false;
+    hostName = normalized.slice(1, closeIdx);
+  } else {
+    if ((normalized.match(/:/g) || []).length > 1) {
+      if (normalized !== "::1") return false;
+      hostName = "::1";
+    } else {
+      hostName = normalized.split(":")[0];
+    }
+  }
   if (isLoopbackAddress(hostName) || hostName === config.host.toLowerCase()) {
     return true;
   }
@@ -66,7 +80,10 @@ function isHostAllowedForHttp(hostHeader: string | undefined, config: ServerConf
   return false;
 }
 
-function isOriginAllowedForHttp(req: http.IncomingMessage, config: ServerConfig): boolean {
+export function isOriginAllowedForHttp(
+  req: http.IncomingMessage,
+  config: Pick<ServerConfig, "httpAuth">
+): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
   if (origin.startsWith("file://")) return false;

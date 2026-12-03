@@ -62,7 +62,10 @@ export interface AuthVerificationResult {
 
 export function isLoopbackAddress(host: string): boolean {
   const h = host.trim().toLowerCase();
-  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h.startsWith("127.");
+  if (h === "localhost" || h === "::1" || h === "[::1]") return true;
+  return /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(
+    h
+  );
 }
 
 export function computePkceS256(verifier: string): string {
