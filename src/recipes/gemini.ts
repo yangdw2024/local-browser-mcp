@@ -137,7 +137,7 @@ export async function askGeminiWeb(
     throw new Error("Failed to insert prompt text into Gemini composer.");
   }
 
-  // Wait briefly for the Send button to become enabled, then click it (fallback to Enter)
+  // Wait briefly for the Send button to become enabled, then click it (excluding "Send feedback"!)
   let clickedSend = false;
   const sendDeadline = Date.now() + 2500;
   while (Date.now() < sendDeadline) {
@@ -145,11 +145,18 @@ export async function askGeminiWeb(
       tabId: targetTabId,
       expectedHostSuffix: "gemini.google.com",
       expression: `(() => {
-        const btn = document.querySelector(
-          'button.send-button, button[aria-label*="发送"], button[aria-label*="Send"], button[data-test-id="send-button"]'
-        );
-        const enabled = btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && btn.getBoundingClientRect().width > 0;
-        if (enabled) {
+        const candidates = [
+          ...document.querySelectorAll(
+            'button.send-button, button[data-test-id="send-button"], button[aria-label="发送"], button[aria-label="Send message"], button[aria-label*="发送"], button[aria-label*="Send"]'
+          ),
+        ];
+        const btn = candidates.find((el) => {
+          const aria = (el.getAttribute('aria-label') || el.textContent || '').trim();
+          if (/feedback|反馈/i.test(aria)) return false;
+          const r = el.getBoundingClientRect();
+          return !el.disabled && el.getAttribute('aria-disabled') !== 'true' && r.width > 0 && r.height > 0;
+        });
+        if (btn) {
           btn.click();
           return true;
         }
@@ -163,7 +170,24 @@ export async function askGeminiWeb(
     await new Promise((r) => setTimeout(r, 150));
   }
 
-  if (!clickedSend) {
+  // Verify the prompt actually submitted (composer cleared); fallback to Enter if still populated
+  await new Promise((r) => setTimeout(r, 350));
+  const stillHasText = await manager.evalRecipeExpression<boolean>({
+    tabId: targetTabId,
+    expectedHostSuffix: "gemini.google.com",
+    expression: `(() => {
+      const box = document.querySelector(${JSON.stringify(COMPOSER_SELECTOR)});
+      if (!box) return false;
+      const text = (box.innerText || '').trim();
+      if (text.length > 0) {
+        box.focus();
+        return true;
+      }
+      return false;
+    })()`,
+  });
+
+  if (!clickedSend || stillHasText.value) {
     await manager.press({
       tabId: targetTabId,
       key: "Enter",
