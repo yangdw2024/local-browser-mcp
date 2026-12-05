@@ -36,6 +36,14 @@ Connecting an AI agent to an authenticated browser is high-sensitivity. `local-b
 
 ## Quick Start
 
+### Option 0: Antigravity 2.0 Native Plugin (Sidecar Aux Pane + MCP + Skill)
+```bash
+npx -y local-browser-mcp@latest antigravity install
+```
+Installs `agy-local-browser` into `~/.gemini/config/plugins/agy-local-browser/` with:
+- **Local Browser Aux Pane** (1-click OAuth 2.1 Gemini Reverse-Control Gateway, proxy-stripped Cloudflare Tunnel / Tailscale Funnel, real browser CDP tab monitor, multi-agent CLI matrix for `codex`/`claude`/`dsh`/`agy`/`gemini`/`opencode`, and 0-token Gemini Web `ask`).
+- Built-in `local-browser` MCP server + `gemini-local-control` skill. See [antigravity-plugin/README.md](./antigravity-plugin/README.md).
+
 ### Option 1: Isolated Research Profile (Recommended)
 ```bash
 # 1. Launch an isolated Research Browser Profile (no daily cookies/passwords)

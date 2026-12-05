@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import type http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import type { HttpAuthConfig } from "./types.js";
 
 export const DEFAULT_ALLOWED_REDIRECT_PREFIXES: string[] = [
@@ -164,10 +167,22 @@ export function isRedirectUriAllowed(uri: string, allowedPrefixes: string[]): bo
   }
 }
 
+export function getDefaultOAuthStatePath(): string {
+  return path.join(os.homedir(), ".local-browser-mcp", "oauth-state.json");
+}
+
+interface PersistedOAuthState {
+  version: 1;
+  clients: RegisteredClient[];
+  accessTokens: TokenRecord[];
+  refreshTokens: TokenRecord[];
+}
+
 export class HttpAuthController {
   public readonly mode: HttpAuthConfig["mode"];
   public readonly oauthPasscode: string;
   public readonly bearerToken: string;
+  public readonly statePath: string | null;
   private readonly allowedRedirectPrefixes: string[];
   private readonly clients = new Map<string, RegisteredClient>();
   private readonly pendingForms = new Map<string, PendingAuthForm>();
@@ -180,10 +195,20 @@ export class HttpAuthController {
     this.mode = config.mode;
     this.oauthPasscode = config.oauthPasscode || crypto.randomBytes(12).toString("base64url");
     this.bearerToken = config.bearerToken || crypto.randomBytes(24).toString("base64url");
+    this.statePath =
+      config.mode === "oauth"
+        ? config.oauthStatePath === "memory"
+          ? null
+          : config.oauthStatePath || getDefaultOAuthStatePath()
+        : null;
     this.allowedRedirectPrefixes = [
       ...DEFAULT_ALLOWED_REDIRECT_PREFIXES,
       ...(config.allowedRedirectPrefixes ?? []),
     ];
+
+    if (this.statePath) {
+      this.loadPersistedState();
+    }
 
     // Pre-register optional manual OAuth client (for Gemini "Additional settings -> Show more")
     if (config.oauthClientId) {
@@ -361,6 +386,7 @@ export class HttpAuthController {
         createdAt: Math.floor(Date.now() / 1000),
       };
       this.clients.set(clientId, client);
+      this.persistState();
 
       sendJson(res, 201, {
         client_id: client.clientId,
@@ -602,6 +628,7 @@ export class HttpAuthController {
     if (token) {
       this.accessTokens.delete(token);
       this.refreshTokens.delete(token);
+      this.persistState();
     }
     res.writeHead(200, { "cache-control": "no-store" });
     res.end();
@@ -625,6 +652,7 @@ export class HttpAuthController {
       scope,
       expiresAt: now + 30 * 24 * 3600 * 1000,
     });
+    this.persistState();
 
     return {
       access_token: accessToken,
@@ -769,6 +797,58 @@ export class HttpAuthController {
       return false;
     } catch {
       return false;
+    }
+  }
+
+  private loadPersistedState(): void {
+    if (!this.statePath || !fs.existsSync(this.statePath)) return;
+    try {
+      const raw = fs.readFileSync(this.statePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<PersistedOAuthState>;
+      const now = Date.now();
+      if (Array.isArray(parsed.clients)) {
+        for (const c of parsed.clients) {
+          if (c && typeof c.clientId === "string" && Array.isArray(c.redirectUris)) {
+            this.clients.set(c.clientId, c);
+          }
+        }
+      }
+      if (Array.isArray(parsed.accessTokens)) {
+        for (const t of parsed.accessTokens) {
+          if (t && typeof t.token === "string" && typeof t.expiresAt === "number" && t.expiresAt > now) {
+            this.accessTokens.set(t.token, t);
+          }
+        }
+      }
+      if (Array.isArray(parsed.refreshTokens)) {
+        for (const t of parsed.refreshTokens) {
+          if (t && typeof t.token === "string" && typeof t.expiresAt === "number" && t.expiresAt > now) {
+            this.refreshTokens.set(t.token, t);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt/unreadable state file rather than blocking startup
+    }
+  }
+
+  private persistState(): void {
+    if (!this.statePath) return;
+    try {
+      this.gcExpired();
+      const payload: PersistedOAuthState = {
+        version: 1,
+        clients: [...this.clients.values()],
+        accessTokens: [...this.accessTokens.values()],
+        refreshTokens: [...this.refreshTokens.values()],
+      };
+      const dir = path.dirname(this.statePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, this.statePath);
+    } catch {
+      // Best-effort persistence
     }
   }
 

@@ -31,11 +31,24 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
-      - name: Syntax check DSH client module
-        run: node --check client/dsh-client.js
+      - name: Syntax check DSH client & Antigravity plugin modules
+        run: |
+          node --check client/dsh-client.js
+          node --check antigravity-plugin/agy-local-browser/sidecars/local_browser_hub/hub_service.mjs
+          node --check antigravity-plugin/agy-local-browser/sidecars/local_browser_hub/server.mjs
+          node --check antigravity-plugin/agy-local-browser/sidecars/local_browser_hub/ui.mjs
 
       - name: Build
         run: npm run build
 
-      - name: Run tests
-        run: npm test
+      - name: Run core & Antigravity plugin tests
+        run: |
+          npm test
+          node --test antigravity-plugin/test/sidecar.test.mjs
+
+      - name: Smoke test Antigravity plugin installer & npm package
+        run: |
+          node dist/cli.js antigravity install --dir ./tmp-agy-smoke
+          node dist/cli.js antigravity status --dir ./tmp-agy-smoke
+          node dist/cli.js antigravity uninstall --dir ./tmp-agy-smoke
+          npm pack --dry-run

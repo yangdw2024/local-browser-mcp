@@ -58,6 +58,8 @@ test("refuses unauthenticated non-loopback HTTP bind", async () => {
 
 test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations + instructions", async () => {
   const passcode = "test-passcode-9988";
+  const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-oauth-state-"));
+  const statePath = path.join(tmpStateDir, "oauth-state.json");
   const handle = await startHttpServer(
     createDefaultConfig({
       host: "127.0.0.1",
@@ -67,6 +69,7 @@ test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations
       httpAuth: {
         mode: "oauth",
         oauthPasscode: passcode,
+        oauthStatePath: statePath,
       },
     })
   );
@@ -272,7 +275,7 @@ test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations
     assert.equal(byName.get("browser_evaluate")?.annotations?.destructiveHint, true);
     assert.equal(byName.get("browser_download")?.annotations?.destructiveHint, true);
 
-    // 10. Refresh token rotation works
+    // 10. Refresh token rotation works & persists across server restart
     const refreshRes = await fetch(`${handle.url}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -285,8 +288,39 @@ test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations
     assert.equal(refreshRes.status, 200);
     const refreshed = (await refreshRes.json()) as { access_token: string };
     assert.ok(refreshed.access_token && refreshed.access_token !== tokens.access_token);
-  } finally {
+
+    // 11. Restart server with same oauthStatePath -> refreshed access_token still works
     await handle.close();
+    const handle2 = await startHttpServer(
+      createDefaultConfig({
+        host: "127.0.0.1",
+        port: 0,
+        stateless: true,
+        remoteHttp: true,
+        httpAuth: {
+          mode: "oauth",
+          oauthPasscode: passcode,
+          oauthStatePath: statePath,
+        },
+      })
+    );
+    try {
+      const afterRestart = await fetch(handle2.mcpUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${refreshed.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} }),
+      });
+      assert.equal(afterRestart.status, 200);
+    } finally {
+      await handle2.close();
+    }
+  } finally {
+    await handle.close().catch(() => {});
+    fs.rmSync(tmpStateDir, { recursive: true, force: true });
   }
 });
 

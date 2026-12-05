@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   buildRecoveryGuidance,
   discoverBrowserEcosystem,
@@ -84,6 +88,7 @@ COMMANDS:
   serve       Start the MCP server (default command when omitted)
   gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + /agent/mcp + upstreams)
   ask         Query logged-in Gemini Web in 1 deterministic call with 0 local LLM tokens
+  antigravity Install, check, or remove the Antigravity 2.0 native plugin (Sidecar + MCP + Skill)
   skill       List, inspect, or install bundled agent skills (gemini-local-control)
   setup       Print copy-paste MCP config snippets for all supported agents (incl. Gemini)
 
@@ -147,6 +152,11 @@ OPTIONS (gateway):
 
 OPTIONS (ask):
   local-browser-mcp ask "<prompt>" [--reuse] [--close] [--timeout 90000] [--json]
+
+OPTIONS (antigravity):
+  local-browser-mcp antigravity install [--dir <path>]
+  local-browser-mcp antigravity status [--dir <path>]
+  local-browser-mcp antigravity uninstall [--dir <path>]
 
 OPTIONS (skill):
   local-browser-mcp skill list
@@ -662,6 +672,57 @@ async function main(): Promise<void> {
     } else {
       await runStdioServer(config);
     }
+    return;
+  }
+
+  if (command === "antigravity") {
+    const sub = positional[1] || "install";
+    const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const srcPlugin = path.join(pkgRoot, "antigravity-plugin", "agy-local-browser");
+    const targetDir =
+      typeof flags.dir === "string"
+        ? path.resolve(flags.dir)
+        : path.join(os.homedir(), ".gemini", "config", "plugins", "agy-local-browser");
+
+    if (sub === "status") {
+      const installed = fs.existsSync(path.join(targetDir, "plugin.json"));
+      console.log(
+        JSON.stringify(
+          {
+            plugin: "agy-local-browser",
+            version: PACKAGE_VERSION,
+            installed,
+            targetDir,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    if (sub === "uninstall") {
+      if (fs.existsSync(targetDir)) {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+        console.log(`[ok] Removed Antigravity plugin: ${targetDir}`);
+      } else {
+        console.log(`[skip] Antigravity plugin not installed: ${targetDir}`);
+      }
+      return;
+    }
+
+    if (sub !== "install") {
+      throw new Error(`Unknown antigravity subcommand "${sub}". Use install | status | uninstall.`);
+    }
+
+    if (!fs.existsSync(path.join(srcPlugin, "plugin.json"))) {
+      throw new Error(`Bundled Antigravity plugin not found: ${srcPlugin}`);
+    }
+
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.cpSync(srcPlugin, targetDir, { recursive: true, force: true });
+    console.log(`[ok] Installed agy-local-browser v${PACKAGE_VERSION} -> ${targetDir}`);
+    console.log("Restart Antigravity (or reload plugins) and open the 'Local Browser' Aux Pane.");
     return;
   }
 

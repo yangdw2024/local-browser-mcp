@@ -1,7 +1,7 @@
 {
   "name": "local-browser-mcp",
-  "version": "0.8.2",
-  "description": "Universal MCP server & DSH bundle that connects AI agents (DSH, Codex, Doubao/Trae, Antigravity, Claude, Cursor) to your real local Chrome/Edge/Brave browser via CDP — preserving real fingerprint, cookies, institutional login, Cloudflare human-in-the-loop, and direct PDF/file downloads.",
+  "version": "0.9.0",
+  "description": "Universal MCP server, Antigravity 2.0 native plugin & DSH bundle that connects AI agents (Antigravity, DSH, Codex, Doubao/Trae, Claude, Cursor) to your real local Chrome/Edge/Brave browser via CDP and exposes an OAuth 2.1 Gemini Web Reverse-Control Gateway (/agent/mcp + /browser/mcp).",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -57,6 +57,12 @@
     "client",
     "scripts",
     "skills",
+    "antigravity-plugin/agy-local-browser",
+    "antigravity-plugin/install.ps1",
+    "antigravity-plugin/install.sh",
+    "antigravity-plugin/install.bat",
+    "antigravity-plugin/uninstall.bat",
+    "antigravity-plugin/README.md",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
@@ -64,7 +70,9 @@
     "README.md",
     "README.zh-CN.md",
     "CONTRIBUTING.md",
-    "LICENSE"
+    "LICENSE",
+    "!dist/test",
+    "!dist/test/**"
   ],
   "dsh": {
     "bundle": {

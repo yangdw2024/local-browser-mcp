@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { PACKAGE_VERSION } from "./mcp-server.js";
 
-export type LocalAgentKind = "codex" | "claude" | "shell";
+export type LocalAgentKind = "codex" | "claude" | "dsh" | "agy" | "gemini" | "opencode" | "shell";
 
 export interface DetectedCliTool {
   name: string;
@@ -66,10 +66,10 @@ const SENSITIVE_FILE_PATTERNS: RegExp[] = [
 ];
 
 const AGENT_BRIDGE_INSTRUCTIONS = [
-  "local-agent-bridge exposes a sandboxed local workspace executor and asynchronous local CLI Agent dispatcher (e.g. Codex / Claude Code) on the user's machine.",
+  "local-agent-bridge exposes a sandboxed local workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, shell) on the user's machine.",
   "Control-plane guidelines:",
   "1. Prefer direct zero-LLM-cost deterministic tools (local_list_files, local_read_file, local_write_file, local_run_command) for file inspection, small edits, git operations, and running tests—this spends 0 local LLM tokens.",
-  "2. Use agent_dispatch_task ONLY for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent (codex/claude) adds real value. It returns immediately with a task_id; poll with agent_task_status and read details with agent_read_logs.",
+  "2. Use agent_dispatch_task ONLY for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent (codex/claude/dsh/agy/gemini/opencode) adds real value. It returns immediately with a task_id; poll with agent_task_status and read details with agent_read_logs.",
   "3. All file and command paths are strictly confined to the configured workspace root.",
 ].join("\n");
 
@@ -157,7 +157,20 @@ export function resolveConfinedPath(
 }
 
 export function detectLocalCliTools(): DetectedCliTool[] {
-  const names = ["codex", "claude", "dsh", "git", "node", "python", "python3"];
+  const names = [
+    "codex",
+    "claude",
+    "dsh",
+    "agy",
+    "gemini",
+    "opencode",
+    "cloudflared",
+    "tailscale",
+    "git",
+    "node",
+    "python",
+    "python3",
+  ];
   const finder = process.platform === "win32" ? "where" : "which";
   return names.map((name) => {
     try {
@@ -442,20 +455,26 @@ export class LocalAgentBridgeManager {
     );
 
     let child: ChildProcess;
+    const spawnAgentCli = (bin: string, args: string[]) =>
+      spawn(bin, args, {
+        cwd,
+        shell: process.platform === "win32",
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
     if (opts.agent === "codex") {
-      child = spawn("codex", ["exec", opts.prompt], {
-        cwd,
-        shell: process.platform === "win32",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawnAgentCli("codex", ["exec", opts.prompt]);
     } else if (opts.agent === "claude") {
-      child = spawn("claude", ["-p", opts.prompt], {
-        cwd,
-        shell: process.platform === "win32",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      child = spawnAgentCli("claude", ["-p", opts.prompt]);
+    } else if (opts.agent === "dsh") {
+      child = spawnAgentCli("dsh", ["run", opts.prompt]);
+    } else if (opts.agent === "agy") {
+      child = spawnAgentCli("agy", ["chat", opts.prompt]);
+    } else if (opts.agent === "gemini") {
+      child = spawnAgentCli("gemini", ["-p", opts.prompt]);
+    } else if (opts.agent === "opencode") {
+      child = spawnAgentCli("opencode", ["run", opts.prompt]);
     } else {
       child = spawn(opts.prompt, {
         cwd,
@@ -745,10 +764,12 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Dispatch Async Local Agent Task",
       description:
-        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, or shell) in the background. Returns immediately with task_id to prevent cloud HTTP timeouts.",
+        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, dsh, agy, gemini, opencode, or shell) in the background. Returns immediately with task_id to prevent cloud HTTP timeouts.",
       inputSchema: {
-        agent: z.enum(["codex", "claude", "shell"]).describe("Local runner to dispatch: codex, claude, or shell."),
-        prompt: z.string().describe("Task prompt (for codex/claude) or shell command (for shell)."),
+        agent: z
+          .enum(["codex", "claude", "dsh", "agy", "gemini", "opencode", "shell"])
+          .describe("Local runner to dispatch: codex, claude, dsh, agy, gemini, opencode, or shell."),
+        prompt: z.string().describe("Task prompt (for agent CLIs) or shell command (for shell)."),
         subpath: z.string().optional().describe("Optional relative working subdirectory inside workspace."),
         timeout_ms: z.number().int().min(5000).max(1800000).optional().describe("Max wall-clock timeout in ms (default: 600000)."),
       },

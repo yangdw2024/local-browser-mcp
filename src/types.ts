@@ -152,6 +152,8 @@ export interface HttpAuthConfig {
   oauthClientId?: string;
   /** Optional pre-registered manual OAuth client_secret */
   oauthClientSecret?: string;
+  /** File path to persist OAuth 2.1 clients/tokens across restarts (default: ~/.local-browser-mcp/oauth-state.json; set "memory" to disable) */
+  oauthStatePath?: string;
   /** Additional trusted OAuth redirect URI prefixes beyond Google Gemini & localhost */
   allowedRedirectPrefixes?: string[];
   /** Cloudflare Access Application Audience (AUD) tag when mode === "cloudflare-access" */

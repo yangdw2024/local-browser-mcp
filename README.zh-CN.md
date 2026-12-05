@@ -38,6 +38,14 @@
 
 ## 快速上手
 
+### 方式零：Antigravity 2.0 原生插件（右侧控制台 + MCP + Skill 一键装好）
+```bash
+npx -y local-browser-mcp@latest antigravity install
+```
+自动安装 `agy-local-browser` 到 `~/.gemini/config/plugins/agy-local-browser/`：
+- **右侧「Local Browser」控制台**：一键启停 OAuth 2.1 反向总控网关（`/agent/mcp` + `/browser/mcp`）、自动清代理拉起 Cloudflare Tunnel / Tailscale Funnel、实时探测真实浏览器 CDP 标签页与安全策略、检测本机多 Agent CLI（`codex`/`claude`/`dsh`/`agy`/`gemini`/`opencode`）并支持 0 本地额度单次直问网页版 Gemini。
+- 内置 `local-browser` MCP 服务与 `gemini-local-control` 技能。详见 [antigravity-plugin/README.md](./antigravity-plugin/README.md)。
+
 ### 方式一：独立科研隔离模式（最推荐）
 ```bash
 # 1. 启动与日常 Cookie 物理隔离的科研专用浏览器

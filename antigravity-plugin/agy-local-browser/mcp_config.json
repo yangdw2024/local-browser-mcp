@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "local-browser": {
+      "command": "npx",
+      "args": ["-y", "local-browser-mcp", "serve", "--auto-launch"]
+    }
+  }
+}

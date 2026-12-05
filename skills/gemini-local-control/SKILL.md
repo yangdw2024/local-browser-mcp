@@ -6,7 +6,7 @@ description: 一键将网页版/手机端 Gemini（Developer Mode / Connected Ap
 # Gemini Local Control — 控制权反转与双向协同工作流
 
 本技能封装了 **`local-browser-mcp`（v0.7.2+）** 已在生产实测验证的完整双通道工作流：
-1. **通道 A（核心：控制权反转）**：让 **Web / 手机 Gemini** 作为唯一推理大脑，通过公网 HTTPS + OAuth 2.1（PKCE `S256` + DCR）调用你本机的确定性执行器（`/agent/mcp` 读写文件、跑命令、异步派发 `codex`/`claude`/`shell`）和真实浏览器（`/browser/mcp`）——**本地大模型 Token 消耗为 0**。
+1. **通道 A（核心：控制权反转）**：让 **Web / 手机 Gemini** 作为唯一推理大脑，通过公网 HTTPS + OAuth 2.1（PKCE `S256` + DCR + 本地持久化状态）调用你本机的确定性执行器（`/agent/mcp` 读写文件、跑命令、异步派发 `codex`/`claude`/`dsh`/`agy`/`gemini`/`opencode`/`shell`）和真实浏览器（`/browser/mcp`）——**本地大模型 Token 消耗为 0**。
 2. **通道 B（确定性单次配方）**：当本地脚本或流水线确实需要借用网页版 Gemini 独占能力（Notebook / Deep Research / 独立交叉审稿）时，使用 1 次确定性调用 `local-browser-mcp ask "<prompt>"` 或 `browser_gemini_ask`，**0 DOM 快照污染**，不走多步 `snapshot → click → sleep`。
 
 ---

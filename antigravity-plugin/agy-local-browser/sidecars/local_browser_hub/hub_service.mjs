@@ -1,0 +1,640 @@
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = resolve(__dirname, '../..');
+const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
+
+export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
+export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
+export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
+export const SUPPORTED_TUNNELS = ['cloudflared', 'tailscale'];
+export const PASSCODE_RE = /^[A-Za-z0-9._-]{6,64}$/;
+
+const MAX_LOG_CHARS = 16 * 1024;
+
+export function validatePort(port, fallback = 8768, minPort = 1) {
+  if (port === undefined || port === null || port === '') return fallback;
+  const num = Number.parseInt(String(port), 10);
+  if (!Number.isInteger(num) || num < minPort || num > 65535) {
+    throw new Error(`Invalid port: ${port} (must be ${minPort}-65535)`);
+  }
+  return num;
+}
+
+export function validateHttpUrl(raw, { requireHttps = false, allowBlank = false } = {}) {
+  const val = String(raw || '').trim();
+  if (!val) {
+    if (allowBlank) return '';
+    throw new Error('URL is required');
+  }
+  if (allowBlank && val === 'about:blank') return 'about:blank';
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    throw new Error(`Invalid URL: ${val}`);
+  }
+  if (requireHttps) {
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`Public tunnel URL must use https:// (got ${parsed.protocol})`);
+    }
+  } else if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`URL must use http:// or https:// (got ${parsed.protocol})`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function validatePasscode(raw) {
+  const val = String(raw || '').trim();
+  if (!val) {
+    return crypto.randomBytes(9).toString('base64url');
+  }
+  if (!PASSCODE_RE.test(val)) {
+    throw new Error('Passcode must be 6-64 characters matching [A-Za-z0-9._-]');
+  }
+  return val;
+}
+
+export function validateWorkspaceDir(raw) {
+  const val = String(raw || '').trim();
+  if (!val) {
+    throw new Error('Workspace directory is required when enabling /agent/mcp');
+  }
+  const abs = resolve(val);
+  if (!existsSync(abs) || !statSync(abs).isDirectory()) {
+    throw new Error(`Workspace directory does not exist: ${abs}`);
+  }
+  return abs;
+}
+
+export function stripProxyEnv(env = process.env) {
+  const clean = { ...env };
+  for (const key of [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+  ]) {
+    delete clean[key];
+  }
+  return clean;
+}
+
+export function extractTunnelUrl(text) {
+  const cf = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i.exec(text);
+  if (cf) return cf[0];
+  const ts = /https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?/i.exec(text);
+  if (ts) return ts[0];
+  return null;
+}
+
+function appendLog(current, chunk) {
+  const next = current + String(chunk || '');
+  return next.length > MAX_LOG_CHARS ? next.slice(-MAX_LOG_CHARS) : next;
+}
+
+function readLocalRuntimeConfig() {
+  const runtimeCfgPath = join(PLUGIN_ROOT, 'runtime.json');
+  if (existsSync(runtimeCfgPath)) {
+    try {
+      return JSON.parse(readFileSync(runtimeCfgPath, 'utf8'));
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+export function resolveCliInvocation(env = process.env) {
+  const runtimeCfg = readLocalRuntimeConfig();
+  const candidates = [
+    env.LOCAL_BROWSER_MCP_CLI,
+    runtimeCfg.cliPath,
+    join(REPO_ROOT, 'dist', 'cli.js'),
+  ].filter(Boolean);
+
+  for (const cand of candidates) {
+    if (existsSync(cand)) {
+      return { command: process.execPath, prefixArgs: [cand], source: cand };
+    }
+  }
+  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  return { command: npxBin, prefixArgs: ['-y', 'local-browser-mcp'], source: 'npx:local-browser-mcp' };
+}
+
+export function readPreferencesSafe(home = homedir()) {
+  const prefPath = join(home, '.local-browser-mcp', 'preferences.json');
+  if (!existsSync(prefPath)) return null;
+  try {
+    return JSON.parse(readFileSync(prefPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function detectLocalTools(spawnSyncImpl = spawnSync) {
+  const names = [
+    { name: 'codex', role: 'agent', label: 'OpenAI Codex CLI' },
+    { name: 'claude', role: 'agent', label: 'Claude Code CLI' },
+    { name: 'dsh', role: 'agent', label: 'DeepSeek Harness CLI' },
+    { name: 'agy', role: 'agent', label: 'Antigravity CLI' },
+    { name: 'gemini', role: 'agent', label: 'Gemini CLI' },
+    { name: 'opencode', role: 'agent', label: 'OpenCode CLI' },
+    { name: 'cloudflared', role: 'tunnel', label: 'Cloudflare Tunnel' },
+    { name: 'tailscale', role: 'tunnel', label: 'Tailscale Funnel' },
+    { name: 'git', role: 'runtime', label: 'Git' },
+    { name: 'node', role: 'runtime', label: 'Node.js' },
+    { name: 'python', role: 'runtime', label: 'Python' },
+  ];
+  const finder = process.platform === 'win32' ? 'where' : 'which';
+  return names.map(item => {
+    try {
+      const res = spawnSyncImpl(finder, [item.name], {
+        encoding: 'utf8',
+        timeout: 2500,
+        windowsHide: true,
+        shell: false,
+      });
+      if (res.status === 0 && res.stdout?.trim()) {
+        const firstPath = res.stdout.trim().split(/\r?\n/)[0].trim();
+        return { ...item, available: true, path: firstPath };
+      }
+    } catch {
+      // ignore probe failure
+    }
+    return { ...item, available: false, path: null };
+  });
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchJsonSafe(url, timeoutMs = 1500) {
+  try {
+    const resp = await fetchWithTimeout(url, {}, timeoutMs);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function probeCdp(port = 9222, fetchJsonImpl = fetchJsonSafe) {
+  const safePort = validatePort(port, 9222, 1);
+  const version = await fetchJsonImpl(`http://127.0.0.1:${safePort}/json/version`);
+  if (!version) {
+    return {
+      ok: true,
+      online: false,
+      port: safePort,
+      browser: null,
+      tabs: [],
+    };
+  }
+  const rawTabs = (await fetchJsonImpl(`http://127.0.0.1:${safePort}/json/list`)) || [];
+  const tabs = Array.isArray(rawTabs)
+    ? rawTabs
+      .filter(t => t && t.type === 'page')
+      .map(t => ({
+        id: String(t.id || ''),
+        title: String(t.title || '').slice(0, 120),
+        url: String(t.url || '').slice(0, 260),
+        isGemini: /gemini\.google\.com/i.test(String(t.url || '')),
+      }))
+    : [];
+  return {
+    ok: true,
+    online: true,
+    port: safePort,
+    browser: version.Browser || 'Chromium',
+    tabs,
+  };
+}
+
+export async function verifyPublicGateway(publicUrl, fetchImpl = fetchWithTimeout) {
+  const base = validateHttpUrl(publicUrl, { requireHttps: true });
+  const metaUrl = `${base}/.well-known/oauth-authorization-server`;
+  const mcpUrl = `${base}/agent/mcp`;
+
+  let metadataOk = false;
+  let metadataStatus = 0;
+  let supportsS256 = false;
+  let hasRegistration = false;
+  let metadataError = null;
+  try {
+    const resp = await fetchImpl(metaUrl, { method: 'GET' }, 6000);
+    metadataStatus = resp.status;
+    if (resp.ok) {
+      const json = await resp.json();
+      supportsS256 = Array.isArray(json.code_challenge_methods_supported) && json.code_challenge_methods_supported.includes('S256');
+      hasRegistration = Boolean(json.registration_endpoint);
+      metadataOk = supportsS256 && hasRegistration;
+    }
+  } catch (err) {
+    metadataError = err?.message || 'metadata_fetch_failed';
+  }
+
+  let authChallengeOk = false;
+  let mcpStatus = 0;
+  let wwwAuth = '';
+  let mcpError = null;
+  try {
+    const resp = await fetchImpl(mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }, 6000);
+    mcpStatus = resp.status;
+    wwwAuth = resp.headers.get('www-authenticate') || '';
+    authChallengeOk = resp.status === 401 && /bearer/i.test(wwwAuth);
+  } catch (err) {
+    mcpError = err?.message || 'mcp_probe_failed';
+  }
+
+  return {
+    ok: true,
+    publicUrl: base,
+    agentMcpUrl: `${base}/agent/mcp`,
+    browserMcpUrl: `${base}/browser/mcp`,
+    metadataOk,
+    metadataStatus,
+    supportsS256,
+    hasRegistration,
+    metadataError,
+    authChallengeOk,
+    mcpStatus,
+    wwwAuth,
+    mcpError,
+    readyForGemini: metadataOk && authChallengeOk,
+  };
+}
+
+export function createHubService({
+  env = process.env,
+  fetchJsonImpl = fetchJsonSafe,
+  fetchImpl = fetchWithTimeout,
+  execImpl = execFileAsync,
+  spawnImpl = spawn,
+  spawnSyncImpl = spawnSync,
+} = {}) {
+  const cli = resolveCliInvocation(env);
+
+  let gwProc = null;
+  let gwMeta = {
+    running: false,
+    managed: false,
+    port: 8768,
+    workspace: '',
+    passcode: '',
+    startedAt: null,
+    logs: '',
+  };
+
+  let tunnelProc = null;
+  let tunnelMeta = {
+    running: false,
+    provider: null,
+    port: 8768,
+    publicUrl: null,
+    startedAt: null,
+    logs: '',
+  };
+
+  const runCli = async (cliArgs, timeout = 25000) => {
+    const useShell = process.platform === 'win32' && cli.command.toLowerCase().endsWith('.cmd');
+    const { stdout, stderr } = await execImpl(cli.command, [...cli.prefixArgs, ...cliArgs], {
+      timeout,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+      shell: useShell,
+    });
+    return { stdout: String(stdout || ''), stderr: String(stderr || '') };
+  };
+
+  const stopGateway = () => {
+    if (gwProc) {
+      try { gwProc.kill('SIGTERM'); } catch {}
+      gwProc = null;
+    }
+    gwMeta = {
+      ...gwMeta,
+      running: false,
+      managed: false,
+    };
+    return { ok: true, stopped: true };
+  };
+
+  const stopTunnel = () => {
+    if (tunnelProc) {
+      try { tunnelProc.kill('SIGTERM'); } catch {}
+      tunnelProc = null;
+    }
+    tunnelMeta = {
+      ...tunnelMeta,
+      running: false,
+      publicUrl: null,
+    };
+    return { ok: true, stopped: true };
+  };
+
+  return {
+    health() {
+      const prefs = readPreferencesSafe();
+      return {
+        ok: true,
+        plugin: 'agy-local-browser',
+        version: '0.9.0',
+        platform: process.platform,
+        cliSource: cli.source,
+        gatewayRunning: Boolean(gwProc && gwMeta.running),
+        tunnelRunning: Boolean(tunnelProc && tunnelMeta.running),
+        publicUrl: tunnelMeta.publicUrl,
+        preferences: prefs,
+      };
+    },
+
+    async browserStatus(data = {}) {
+      const port = validatePort(data.port, 9222, 1);
+      const cdp = await probeCdp(port, fetchJsonImpl);
+      return {
+        ...cdp,
+        preferences: readPreferencesSafe(),
+      };
+    },
+
+    async launchBrowser(data = {}) {
+      const channel = String(data.channel || 'auto').toLowerCase();
+      if (!SUPPORTED_CHANNELS.includes(channel)) {
+        throw new Error(`Unsupported browser channel: ${channel}`);
+      }
+      const port = validatePort(data.port, 9222, 1);
+      const url = validateHttpUrl(data.url || '', { allowBlank: true });
+      const args = ['launch', '--port', String(port)];
+      if (channel !== 'auto') args.push('--channel', channel);
+      if (data.research !== false) args.push('--research');
+      else args.push('--managed');
+      if (url) args.push('--url', url);
+      const res = await runCli(args, 20000);
+      return {
+        ok: true,
+        port,
+        channel,
+        output: (res.stdout || res.stderr).trim().slice(0, 2000),
+      };
+    },
+
+    async updateSecurity(data = {}) {
+      const args = ['security'];
+      if (data.mode) {
+        if (!SUPPORTED_SECURITY_MODES.includes(data.mode)) {
+          throw new Error(`Unsupported security mode: ${data.mode}`);
+        }
+        args.push('--mode', data.mode);
+      }
+      if (data.writePolicy) {
+        if (!SUPPORTED_WRITE_POLICIES.includes(data.writePolicy)) {
+          throw new Error(`Unsupported writePolicy: ${data.writePolicy}`);
+        }
+        args.push('--write-policy', data.writePolicy);
+      }
+      if (typeof data.allowEvaluate === 'boolean') {
+        args.push('--allow-evaluate', String(data.allowEvaluate));
+      }
+      const res = await runCli(args, 10000);
+      return {
+        ok: true,
+        output: (res.stdout || res.stderr).trim().slice(0, 2000),
+        preferences: readPreferencesSafe(),
+      };
+    },
+
+    async gatewayStatus(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1200);
+      const externalOnline = Boolean(liveHealth && liveHealth.status === 'ok');
+      return {
+        ok: true,
+        port,
+        online: externalOnline || Boolean(gwProc && gwMeta.running),
+        managed: Boolean(gwProc && gwMeta.running),
+        health: liveHealth,
+        workspace: gwMeta.workspace,
+        passcode: gwMeta.managed ? gwMeta.passcode : '',
+        startedAt: gwMeta.startedAt,
+        logs: gwMeta.logs.slice(-4000),
+        tunnel: {
+          running: Boolean(tunnelProc && tunnelMeta.running),
+          provider: tunnelMeta.provider,
+          port: tunnelMeta.port,
+          publicUrl: tunnelMeta.publicUrl,
+          agentMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/agent/mcp` : null,
+          browserMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/browser/mcp` : null,
+          logs: tunnelMeta.logs.slice(-4000),
+        },
+      };
+    },
+
+    async startGateway(data = {}) {
+      const port = validatePort(data.port, 8768, 1024);
+      const workspace = validateWorkspaceDir(data.workspace);
+      const passcode = validatePasscode(data.passcode);
+
+      if (gwProc) {
+        stopGateway();
+      }
+
+      const args = [
+        ...cli.prefixArgs,
+        'gateway',
+        '--enable-agent',
+        '--workspace', workspace,
+        '--host', '127.0.0.1',
+        '--port', String(port),
+        '--auth', 'oauth',
+        '--auth-passcode', passcode,
+      ];
+
+      const useShell = process.platform === 'win32' && cli.command.toLowerCase().endsWith('.cmd');
+      const child = spawnImpl(cli.command, args, {
+        cwd: workspace,
+        windowsHide: true,
+        shell: useShell,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      gwProc = child;
+      gwMeta = {
+        running: true,
+        managed: true,
+        port,
+        workspace,
+        passcode,
+        startedAt: new Date().toISOString(),
+        logs: '',
+      };
+
+      child.stdout?.on('data', d => { gwMeta.logs = appendLog(gwMeta.logs, d.toString('utf8')); });
+      child.stderr?.on('data', d => { gwMeta.logs = appendLog(gwMeta.logs, d.toString('utf8')); });
+      child.once('exit', code => {
+        gwMeta.logs = appendLog(gwMeta.logs, `\n[gateway exited with code ${code}]\n`);
+        gwMeta.running = false;
+        gwMeta.managed = false;
+        if (gwProc === child) gwProc = null;
+      });
+
+      let health = null;
+      for (let i = 0; i < 20; i++) {
+        await new Promise(r => setTimeout(r, 300));
+        if (!gwMeta.running) break;
+        health = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1000);
+        if (health && health.status === 'ok') break;
+      }
+
+      if (!health || health.status !== 'ok') {
+        throw new Error(`Gateway failed to become healthy on 127.0.0.1:${port}. Logs: ${gwMeta.logs.slice(-600)}`);
+      }
+
+      return {
+        ok: true,
+        port,
+        workspace,
+        passcode,
+        health,
+        oauthMetadataUrl: `http://127.0.0.1:${port}/.well-known/oauth-authorization-server`,
+      };
+    },
+
+    stopGateway() {
+      return stopGateway();
+    },
+
+    async startTunnel(data = {}) {
+      const provider = String(data.provider || 'cloudflared').toLowerCase();
+      if (!SUPPORTED_TUNNELS.includes(provider)) {
+        throw new Error(`Unsupported tunnel provider: ${provider}`);
+      }
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+
+      if (tunnelProc) {
+        stopTunnel();
+      }
+
+      const cleanEnv = stripProxyEnv(env);
+      const bin = provider === 'cloudflared' ? 'cloudflared' : 'tailscale';
+      const args = provider === 'cloudflared'
+        ? ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`]
+        : ['funnel', String(port)];
+
+      const child = spawnImpl(bin, args, {
+        env: cleanEnv,
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      tunnelProc = child;
+      tunnelMeta = {
+        running: true,
+        provider,
+        port,
+        publicUrl: null,
+        startedAt: new Date().toISOString(),
+        logs: '',
+      };
+
+      const onData = chunk => {
+        const text = chunk.toString('utf8');
+        tunnelMeta.logs = appendLog(tunnelMeta.logs, text);
+        if (!tunnelMeta.publicUrl) {
+          const found = extractTunnelUrl(text);
+          if (found) tunnelMeta.publicUrl = found;
+        }
+      };
+
+      child.stdout?.on('data', onData);
+      child.stderr?.on('data', onData);
+      child.once('error', err => {
+        tunnelMeta.logs = appendLog(tunnelMeta.logs, `\n[tunnel error: ${err.message}]\n`);
+        tunnelMeta.running = false;
+        if (tunnelProc === child) tunnelProc = null;
+      });
+      child.once('exit', code => {
+        tunnelMeta.logs = appendLog(tunnelMeta.logs, `\n[tunnel exited with code ${code}]\n`);
+        tunnelMeta.running = false;
+        if (tunnelProc === child) tunnelProc = null;
+      });
+
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 400));
+        if (tunnelMeta.publicUrl || !tunnelMeta.running) break;
+      }
+
+      return {
+        ok: true,
+        provider,
+        port,
+        running: tunnelMeta.running,
+        publicUrl: tunnelMeta.publicUrl,
+        agentMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/agent/mcp` : null,
+        browserMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/browser/mcp` : null,
+        logs: tunnelMeta.logs.slice(-2000),
+      };
+    },
+
+    stopTunnel() {
+      return stopTunnel();
+    },
+
+    verifyTunnel(data = {}) {
+      const targetUrl = data.publicUrl || tunnelMeta.publicUrl;
+      if (!targetUrl) {
+        throw new Error('No public HTTPS URL available to verify');
+      }
+      return verifyPublicGateway(targetUrl, fetchImpl);
+    },
+
+    detectTools() {
+      return {
+        ok: true,
+        tools: detectLocalTools(spawnSyncImpl),
+      };
+    },
+
+    async askGemini(data = {}) {
+      const prompt = String(data.prompt || '').trim();
+      if (!prompt) {
+        throw new Error('Prompt cannot be empty');
+      }
+      const args = ['ask', prompt, '--json'];
+      if (data.closeTab !== false) args.push('--close');
+      const res = await runCli(args, 120000);
+      const raw = res.stdout.trim();
+      try {
+        return { ok: true, result: JSON.parse(raw) };
+      } catch {
+        return { ok: true, result: { answer: raw || res.stderr.trim() } };
+      }
+    },
+
+    shutdown() {
+      stopTunnel();
+      stopGateway();
+    },
+  };
+}
