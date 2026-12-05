@@ -5,17 +5,64 @@ import os from "node:os";
 import path from "node:path";
 import type { HttpAuthConfig } from "./types.js";
 
+export type OAuthClientPreset = "gemini" | "chatgpt" | "claude";
+
+export const OAUTH_CLIENT_REDIRECT_PRESETS: Record<OAuthClientPreset, string[]> = {
+  gemini: [
+    "https://oauth-redirect.googleusercontent.com/r/",
+    "https://oauth-redirect.googleusercontent.com/a/",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/",
+    "https://oauth-redirect-sandbox.googleusercontent.com/a/",
+    "https://oauth-redirect-test.googleusercontent.com/r/",
+    "https://oauth-redirect-test.googleusercontent.com/a/",
+  ],
+  chatgpt: [
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/",
+    "https://platform.openai.com/apps-manage/oauth",
+  ],
+  claude: [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+  ],
+};
+
 export const DEFAULT_ALLOWED_REDIRECT_PREFIXES: string[] = [
-  "https://oauth-redirect.googleusercontent.com/r/",
-  "https://oauth-redirect.googleusercontent.com/a/",
-  "https://oauth-redirect-sandbox.googleusercontent.com/r/",
-  "https://oauth-redirect-sandbox.googleusercontent.com/a/",
-  "https://oauth-redirect-test.googleusercontent.com/r/",
-  "https://oauth-redirect-test.googleusercontent.com/a/",
+  ...OAUTH_CLIENT_REDIRECT_PRESETS.gemini,
   "http://127.0.0.1:",
   "http://localhost:",
   "http://[::1]:",
 ];
+
+export function resolveAllowedRedirectPrefixes(opts: {
+  clients?: string[];
+  extraPrefixes?: string[];
+} = {}): string[] {
+  const prefixes = new Set<string>();
+  for (const rawClient of opts.clients ?? []) {
+    const key = rawClient.trim().toLowerCase() as OAuthClientPreset;
+    const preset = OAUTH_CLIENT_REDIRECT_PRESETS[key];
+    if (!preset) {
+      throw new Error(`Unknown OAuth client preset "${rawClient}". Supported: gemini, chatgpt, claude.`);
+    }
+    for (const p of preset) prefixes.add(p);
+  }
+  for (const rawPrefix of opts.extraPrefixes ?? []) {
+    const clean = rawPrefix.trim();
+    if (!clean) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      throw new Error(`Invalid OAuth redirect prefix URL: "${clean}"`);
+    }
+    if (parsed.protocol !== "https:" && !isLoopbackAddress(parsed.hostname)) {
+      throw new Error(`OAuth redirect prefix must use https:// (or loopback http://): "${clean}"`);
+    }
+    prefixes.add(clean);
+  }
+  return [...prefixes];
+}
 
 interface RegisteredClient {
   clientId: string;
@@ -302,6 +349,7 @@ export class HttpAuthController {
         code_challenge_methods_supported: ["S256"],
         token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
         scopes_supported: ["mcp:read", "mcp:write"],
+        authorization_response_iss_parameter_supported: true,
       });
       return true;
     }
@@ -546,6 +594,7 @@ export class HttpAuthController {
     });
 
     redirect.searchParams.set("code", code);
+    redirect.searchParams.set("iss", this.resolveIssuer(req));
     if (pending.state) redirect.searchParams.set("state", pending.state);
     res.writeHead(302, { Location: redirect.toString(), "cache-control": "no-store" });
     res.end();

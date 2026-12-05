@@ -22,6 +22,7 @@ import {
   type SkillInstallTarget,
 } from "./skill-installer.js";
 import { createDefaultConfig, PACKAGE_VERSION, resolveHttpAuthConfig } from "./mcp-server.js";
+import { resolveAllowedRedirectPrefixes } from "./oauth.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import {
   getDefaultGatewayConfigPath,
@@ -150,6 +151,8 @@ OPTIONS (gateway):
   --port <num>              Gateway listen port (default: 8765)
   --host <addr>             Gateway listen host (default: 127.0.0.1)
   --auth <mode>             oauth | cloudflare-access | bearer | none (default: oauth)
+  --oauth-clients <list>    Comma-separated OAuth redirect presets: gemini,chatgpt,claude
+  --oauth-redirect-prefix   Comma-separated extra trusted HTTPS OAuth redirect URI prefixes
   --public-url <https://..> Public HTTPS origin of Cloudflare Tunnel or Tailscale Funnel
 
 OPTIONS (ask):
@@ -585,9 +588,27 @@ async function main(): Promise<void> {
       fileCfg.auth?.mode ??
       "oauth";
 
+    const cliOAuthClients =
+      typeof flags["oauth-clients"] === "string"
+        ? flags["oauth-clients"].split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+    const cliRedirectPrefixes =
+      typeof flags["oauth-redirect-prefix"] === "string"
+        ? flags["oauth-redirect-prefix"].split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+    const extraAllowedRedirects = resolveAllowedRedirectPrefixes({
+      clients: cliOAuthClients,
+      extraPrefixes: cliRedirectPrefixes,
+    });
+    const mergedRedirectPrefixes = [
+      ...(fileCfg.auth?.allowedRedirectPrefixes ?? []),
+      ...extraAllowedRedirects,
+    ];
+
     const auth = resolveHttpAuthConfig({
       ...fileCfg.auth,
       mode: authMode,
+      allowedRedirectPrefixes: mergedRedirectPrefixes.length > 0 ? [...new Set(mergedRedirectPrefixes)] : undefined,
       publicUrl:
         typeof flags["public-url"] === "string"
           ? flags["public-url"]
@@ -659,8 +680,20 @@ async function main(): Promise<void> {
       securityOverride.writePolicy = flags["write-policy"] as WritePolicy;
     }
 
+    const serveRedirectPrefixes = resolveAllowedRedirectPrefixes({
+      clients:
+        typeof flags["oauth-clients"] === "string"
+          ? flags["oauth-clients"].split(",").map((s) => s.trim()).filter(Boolean)
+          : [],
+      extraPrefixes:
+        typeof flags["oauth-redirect-prefix"] === "string"
+          ? flags["oauth-redirect-prefix"].split(",").map((s) => s.trim()).filter(Boolean)
+          : [],
+    });
+
     const httpAuth = resolveHttpAuthConfig({
       mode: defaultAuthMode,
+      allowedRedirectPrefixes: serveRedirectPrefixes.length > 0 ? serveRedirectPrefixes : undefined,
       publicUrl: typeof flags["public-url"] === "string" ? flags["public-url"] : undefined,
       bearerToken: typeof flags["auth-token"] === "string" ? flags["auth-token"] : undefined,
       oauthPasscode: typeof flags["auth-passcode"] === "string" ? flags["auth-passcode"] : undefined,

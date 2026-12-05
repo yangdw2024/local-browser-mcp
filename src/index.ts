@@ -36,6 +36,8 @@ export { runStdioServer, runHttpServer, startHttpServer } from "./transports.js"
 export {
   HttpAuthController,
   DEFAULT_ALLOWED_REDIRECT_PREFIXES,
+  OAUTH_CLIENT_REDIRECT_PRESETS,
+  resolveAllowedRedirectPrefixes,
   computePkceS256,
   isRedirectUriAllowed,
   isLoopbackAddress,
@@ -93,6 +95,7 @@ export {
   escapeWindowsCmdArg,
 } from "./agent-bridge.js";
 export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
+export { connectGeminiDevMode, resolveChromeDevToolsWsUrl } from "./recipes/gemini-devmode.js";
 export {
   DSH_BUNDLED_SKILL_RANK,
   getBundledSkillsRoot,

@@ -9,6 +9,7 @@ import {
   createDefaultConfig,
   isRedirectUriAllowed,
   DEFAULT_ALLOWED_REDIRECT_PREFIXES,
+  resolveAllowedRedirectPrefixes,
   startHttpServer,
   startMcpGateway,
   SERVER_INSTRUCTIONS,
@@ -45,6 +46,15 @@ test("redirect URI allowlist accepts Google Gemini & localhost and blocks untrus
     isRedirectUriAllowed("javascript:alert(1)", DEFAULT_ALLOWED_REDIRECT_PREFIXES),
     false
   );
+
+  const multiPlatform = [
+    ...DEFAULT_ALLOWED_REDIRECT_PREFIXES,
+    ...resolveAllowedRedirectPrefixes({ clients: ["chatgpt", "claude"] }),
+  ];
+  assert.equal(isRedirectUriAllowed("https://chatgpt.com/connector_platform_oauth_redirect", multiPlatform), true);
+  assert.equal(isRedirectUriAllowed("https://chatgpt.com/connector/oauth/cb_12345", multiPlatform), true);
+  assert.equal(isRedirectUriAllowed("https://claude.ai/api/mcp/auth_callback", multiPlatform), true);
+  assert.equal(isRedirectUriAllowed("https://evil.example.com/callback", multiPlatform), false);
 });
 
 test("refuses unauthenticated non-loopback HTTP bind", async () => {

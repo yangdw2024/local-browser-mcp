@@ -264,6 +264,14 @@ export function createSidecarHtml() {
           <label data-i18n="gwPasscode">OAuth 本地口令 (留空自动生成)</label>
           <input id="gwPasscode" placeholder="auto-generated">
         </div>
+        <div class="field full">
+          <label data-i18n="oauthClientsLabel">放行的云端 AI OAuth 回调平台</label>
+          <div class="row">
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--lbm-fg);"><input id="ocGemini" type="checkbox" checked style="width:auto;"> Gemini</label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--lbm-fg);"><input id="ocChatgpt" type="checkbox" checked style="width:auto;"> ChatGPT</label>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--lbm-fg);"><input id="ocClaude" type="checkbox" checked style="width:auto;"> Claude</label>
+          </div>
+        </div>
       </div>
       <div class="row" style="margin-top:8px;">
         <button id="startGwBtn" class="primary" type="button" data-i18n="startGw">启动 OAuth 网关</button>
@@ -409,6 +417,7 @@ export function createSidecarHtml() {
       workspaceLabel: '沙盒锁定工作区目录 (--workspace)',
       gwPort: '本地回环端口 (127.0.0.1)',
       gwPasscode: 'OAuth 本地口令 (留空自动生成)',
+      oauthClientsLabel: '放行的云端 AI OAuth 回调平台',
       startGw: '启动 OAuth 网关',
       stopGw: '停止网关',
       tunnelTitle: '公网 HTTPS 隧道 (自动清 Proxy 防 429)',
@@ -443,6 +452,7 @@ export function createSidecarHtml() {
       workspaceLabel: 'Confined Workspace Root (--workspace)',
       gwPort: 'Loopback Port (127.0.0.1)',
       gwPasscode: 'OAuth Consent Passcode (auto if blank)',
+      oauthClientsLabel: 'Allowed Cloud AI OAuth Platforms',
       startGw: 'Start OAuth Gateway',
       stopGw: 'Stop Gateway',
       tunnelTitle: 'Public HTTPS Tunnel (Proxy-Stripped)',
@@ -674,8 +684,18 @@ export function createSidecarHtml() {
     if (tun.running && tun.publicUrl) {
       tb.textContent = (tun.provider || 'HTTPS').toUpperCase() + ' LIVE';
       tb.className = 'pill ok';
-      ep.appendChild(makeKvRow('Gemini Local Agent MCP URL', tun.agentMcpUrl, '/agent/mcp'));
-      ep.appendChild(makeKvRow('Gemini Local Browser MCP URL', tun.browserMcpUrl, '/browser/mcp'));
+      const healthRoutes = (st.health && Array.isArray(st.health.routes))
+        ? st.health.routes.filter(r => r !== '/mcp')
+        : ['/agent/mcp', '/browser/mcp'];
+      const labelMap = {
+        '/agent/mcp': 'Local Agent Bridge (Files + CLI)',
+        '/browser/mcp': 'Real Local Browser (CDP)',
+        '/desktop/mcp': 'Omni Desktop Control (GUI + OCR)',
+        '/gaussian/mcp': 'Gaussian 16 Quantum Chem MCP',
+      };
+      for (const r of healthRoutes) {
+        ep.appendChild(makeKvRow(labelMap[r] || ('Upstream MCP ' + r), tun.publicUrl + r, r));
+      }
     } else if (tun.running) {
       tb.textContent = 'CONNECTING...';
       tb.className = 'pill warn';
@@ -826,10 +846,15 @@ export function createSidecarHtml() {
     const btn = $('startGwBtn');
     btn.disabled = true;
     try {
+      const oauthClients = [];
+      if ($('ocGemini').checked) oauthClients.push('gemini');
+      if ($('ocChatgpt').checked) oauthClients.push('chatgpt');
+      if ($('ocClaude').checked) oauthClients.push('claude');
       const res = await api('/api/gateway/start', {
         workspace: $('gwWorkspace').value.trim(),
         port: Number.parseInt($('gwPort').value || '8768', 10),
         passcode: $('gwPasscode').value.trim(),
+        oauthClients,
       });
       if (res.passcode && !$('gwPasscode').value.trim()) {
         $('gwPasscode').value = res.passcode;

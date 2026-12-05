@@ -452,7 +452,7 @@ export function createHubService({
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.10.0',
+        version: '0.11.0',
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),
@@ -555,6 +555,10 @@ export function createHubService({
       const passcode = validatePasscode(data.passcode);
       const detectedFunnelUrl = detectExistingTailscaleFunnel(port, spawnSyncImpl);
       const publicUrl = data.publicUrl ? validateHttpUrl(data.publicUrl, { requireHttps: true }) : (detectedFunnelUrl || '');
+      const allowedPresets = new Set(['gemini', 'chatgpt', 'claude']);
+      const oauthClients = Array.isArray(data.oauthClients)
+        ? data.oauthClients.map(s => String(s).trim().toLowerCase()).filter(s => allowedPresets.has(s))
+        : ['gemini', 'chatgpt', 'claude'];
 
       if (gwProc) {
         stopGateway();
@@ -570,6 +574,9 @@ export function createHubService({
         '--auth', 'oauth',
         '--auth-passcode', passcode,
       ];
+      if (oauthClients.length > 0) {
+        args.push('--oauth-clients', oauthClients.join(','));
+      }
       if (publicUrl) {
         args.push('--public-url', publicUrl);
       }
