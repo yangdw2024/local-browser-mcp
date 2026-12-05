@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { startHttpServer, startMcpGateway, createDefaultConfig } from "../index.js";
+import { isHostAllowedForHttp } from "../transports.js";
 
 test("Streamable HTTP MCP server defaults to bearer auth, rejects foreign Origin, and serves tools/list", async () => {
   const cfg = createDefaultConfig({ port: 0, host: "127.0.0.1" });
@@ -117,4 +118,22 @@ test("MCP Gateway enforces Host/Origin checks and handles invalid JSON without c
   } finally {
     await gw.close();
   }
+});
+
+test("isHostAllowedForHttp permits managed Cloudflare/Tailscale tunnel hosts in oauth mode but blocks arbitrary hosts", () => {
+  const oauthCfg = { host: "127.0.0.1", httpAuth: { mode: "oauth" as const } };
+  assert.equal(isHostAllowedForHttp("alpha-beta.trycloudflare.com", oauthCfg), true);
+  assert.equal(isHostAllowedForHttp("node.tail1234.ts.net:8443", oauthCfg), true);
+  assert.equal(isHostAllowedForHttp("evil.example.com", oauthCfg), false);
+
+  const bearerCfg = { host: "127.0.0.1", httpAuth: { mode: "bearer" as const } };
+  assert.equal(isHostAllowedForHttp("alpha-beta.trycloudflare.com", bearerCfg), false);
+  assert.equal(isHostAllowedForHttp("127.0.0.1:8768", bearerCfg), true);
+
+  const customCfg = {
+    host: "127.0.0.1",
+    httpAuth: { mode: "oauth" as const, publicUrl: "https://mcp.example.org:8443" },
+  };
+  assert.equal(isHostAllowedForHttp("mcp.example.org:8443", customCfg), true);
+  assert.equal(isHostAllowedForHttp("other.example.org", customCfg), false);
 });

@@ -47,6 +47,11 @@ export class HttpPayloadError extends Error {
   }
 }
 
+const MANAGED_TUNNEL_HOST_PATTERNS: RegExp[] = [
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/,
+  /^[a-z0-9](?:[a-z0-9.-]{0,126}[a-z0-9])?\.ts\.net$/,
+];
+
 export function isHostAllowedForHttp(
   hostHeader: string | undefined,
   config: Pick<ServerConfig, "host" | "httpAuth">
@@ -72,10 +77,22 @@ export function isHostAllowedForHttp(
   }
   if (config.httpAuth?.publicUrl) {
     try {
-      return new URL(config.httpAuth.publicUrl).host.toLowerCase() === normalized;
+      const pub = new URL(config.httpAuth.publicUrl);
+      if (pub.host.toLowerCase() === normalized || pub.hostname.toLowerCase() === hostName) {
+        return true;
+      }
     } catch {
       return false;
     }
+  }
+  // Allow managed HTTPS tunnel domains (Cloudflare Quick Tunnel / Tailscale Funnel)
+  // when remote auth (OAuth 2.1 or Cloudflare Access JWT) is active.
+  const authMode = config.httpAuth?.mode;
+  if (
+    (authMode === "oauth" || authMode === "cloudflare-access") &&
+    MANAGED_TUNNEL_HOST_PATTERNS.some((re) => re.test(hostName))
+  ) {
+    return true;
   }
   return false;
 }

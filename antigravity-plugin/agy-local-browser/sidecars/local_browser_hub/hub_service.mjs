@@ -89,6 +89,32 @@ export function stripProxyEnv(env = process.env) {
   return clean;
 }
 
+export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
+  try {
+    const res = spawnSyncImpl('tailscale', ['funnel', 'status'], {
+      encoding: 'utf8',
+      timeout: 2500,
+      windowsHide: true,
+      shell: false,
+    });
+    if (res.status !== 0 || !res.stdout) return null;
+    let currentUrl = null;
+    for (const line of res.stdout.split(/\r?\n/)) {
+      const urlMatch = /^(https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?)\s+\(Funnel on\)/i.exec(line.trim());
+      if (urlMatch) {
+        currentUrl = urlMatch[1];
+        continue;
+      }
+      if (currentUrl && new RegExp(`proxy\\s+http://(?:127\\.0\\.0\\.1|localhost):${port}\\b`, 'i').test(line)) {
+        return currentUrl;
+      }
+    }
+  } catch {
+    // tailscale not installed or offline
+  }
+  return null;
+}
+
 export function extractTunnelUrl(text) {
   const cf = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i.exec(text);
   if (cf) return cf[0];
@@ -359,7 +385,7 @@ export function createHubService({
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.9.0',
+        version: '0.9.1',
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),
@@ -428,6 +454,10 @@ export function createHubService({
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
       const liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1200);
       const externalOnline = Boolean(liveHealth && liveHealth.status === 'ok');
+      const detectedFunnelUrl = !tunnelMeta.publicUrl ? detectExistingTailscaleFunnel(port, spawnSyncImpl) : null;
+      const effectivePublicUrl = tunnelMeta.publicUrl || detectedFunnelUrl;
+      const effectiveProvider = tunnelMeta.publicUrl ? tunnelMeta.provider : (detectedFunnelUrl ? 'tailscale' : tunnelMeta.provider);
+      const effectiveTunnelRunning = Boolean((tunnelProc && tunnelMeta.running) || detectedFunnelUrl);
       return {
         ok: true,
         port,
@@ -439,12 +469,13 @@ export function createHubService({
         startedAt: gwMeta.startedAt,
         logs: gwMeta.logs.slice(-4000),
         tunnel: {
-          running: Boolean(tunnelProc && tunnelMeta.running),
-          provider: tunnelMeta.provider,
-          port: tunnelMeta.port,
-          publicUrl: tunnelMeta.publicUrl,
-          agentMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/agent/mcp` : null,
-          browserMcpUrl: tunnelMeta.publicUrl ? `${tunnelMeta.publicUrl}/browser/mcp` : null,
+          running: effectiveTunnelRunning,
+          external: Boolean(!tunnelProc && detectedFunnelUrl),
+          provider: effectiveProvider,
+          port: effectiveTunnelRunning ? port : tunnelMeta.port,
+          publicUrl: effectivePublicUrl,
+          agentMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/agent/mcp` : null,
+          browserMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/browser/mcp` : null,
           logs: tunnelMeta.logs.slice(-4000),
         },
       };
@@ -454,6 +485,8 @@ export function createHubService({
       const port = validatePort(data.port, 8768, 1024);
       const workspace = validateWorkspaceDir(data.workspace);
       const passcode = validatePasscode(data.passcode);
+      const detectedFunnelUrl = detectExistingTailscaleFunnel(port, spawnSyncImpl);
+      const publicUrl = data.publicUrl ? validateHttpUrl(data.publicUrl, { requireHttps: true }) : (detectedFunnelUrl || '');
 
       if (gwProc) {
         stopGateway();
@@ -469,6 +502,9 @@ export function createHubService({
         '--auth', 'oauth',
         '--auth-passcode', passcode,
       ];
+      if (publicUrl) {
+        args.push('--public-url', publicUrl);
+      }
 
       const useShell = process.platform === 'win32' && cli.command.toLowerCase().endsWith('.cmd');
       const child = spawnImpl(cli.command, args, {
@@ -602,7 +638,8 @@ export function createHubService({
     },
 
     verifyTunnel(data = {}) {
-      const targetUrl = data.publicUrl || tunnelMeta.publicUrl;
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const targetUrl = data.publicUrl || tunnelMeta.publicUrl || detectExistingTailscaleFunnel(port, spawnSyncImpl);
       if (!targetUrl) {
         throw new Error('No public HTTPS URL available to verify');
       }

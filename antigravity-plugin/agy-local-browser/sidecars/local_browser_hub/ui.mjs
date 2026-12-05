@@ -847,7 +847,7 @@ export function createSidecarHtml() {
     const btn = $('verifyTunnelBtn');
     btn.disabled = true;
     try {
-      const res = await api('/api/tunnel/verify', {});
+      const res = await api('/api/tunnel/verify', { port: Number.parseInt($('gwPort').value || '8768', 10) });
       $('verifyResult').textContent = res.readyForGemini
         ? ('[PASS] OAuth S256+DCR HTTP ' + res.metadataStatus + ' · /agent/mcp 401 Bearer OK — Ready for Gemini Developer Mode!')
         : ('[CHECK] metadata=' + res.metadataStatus + ' (' + (res.metadataError || 'ok') + '), mcp=' + res.mcpStatus + ' (' + (res.mcpError || 'ok') + ')');

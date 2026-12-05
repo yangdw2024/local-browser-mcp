@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.9.0";
+export const PACKAGE_VERSION = "0.9.1";
 
 const httpUrlSchema = z
   .string()
