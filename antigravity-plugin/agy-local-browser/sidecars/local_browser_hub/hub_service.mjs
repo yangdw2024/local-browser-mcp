@@ -89,6 +89,73 @@ export function stripProxyEnv(env = process.env) {
   return clean;
 }
 
+export function copyToSystemClipboard(text, spawnSyncImpl = spawnSync) {
+  const payload = String(text ?? '');
+  if (!payload) throw new Error('Clipboard text cannot be empty');
+  if (payload.length > 65536) throw new Error('Clipboard text exceeds 64KB limit');
+
+  const attempts = process.platform === 'win32'
+    ? [['clip.exe', []]]
+    : process.platform === 'darwin'
+      ? [['pbcopy', []]]
+      : [['wl-copy', []], ['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]];
+
+  for (const [bin, args] of attempts) {
+    try {
+      const res = spawnSyncImpl(bin, args, {
+        input: payload,
+        encoding: 'utf8',
+        timeout: 3000,
+        windowsHide: true,
+        shell: false,
+      });
+      if (res.status === 0) {
+        return { ok: true, backend: bin };
+      }
+    } catch {
+      // try next clipboard utility
+    }
+  }
+  throw new Error('No OS clipboard utility succeeded');
+}
+
+export function discoverDevToolsActivePorts(home = homedir(), env = process.env) {
+  const candidates = process.platform === 'win32'
+    ? [
+      { channel: 'chrome', file: join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Google', 'Chrome', 'User Data', 'DevToolsActivePort') },
+      { channel: 'edge', file: join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'Microsoft', 'Edge', 'User Data', 'DevToolsActivePort') },
+      { channel: 'brave', file: join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'BraveSoftware', 'Brave-Browser', 'User Data', 'DevToolsActivePort') },
+    ]
+    : process.platform === 'darwin'
+      ? [
+        { channel: 'chrome', file: join(home, 'Library', 'Application Support', 'Google', 'Chrome', 'DevToolsActivePort') },
+        { channel: 'edge', file: join(home, 'Library', 'Application Support', 'Microsoft Edge', 'DevToolsActivePort') },
+      ]
+      : [
+        { channel: 'chrome', file: join(home, '.config', 'google-chrome', 'DevToolsActivePort') },
+        { channel: 'chromium', file: join(home, '.config', 'chromium', 'DevToolsActivePort') },
+        { channel: 'edge', file: join(home, '.config', 'microsoft-edge', 'DevToolsActivePort') },
+      ];
+
+  const found = [];
+  for (const c of candidates) {
+    if (!existsSync(c.file)) continue;
+    try {
+      const lines = readFileSync(c.file, 'utf8').trim().split(/\r?\n/);
+      if (lines.length >= 2 && /^\d+$/.test(lines[0].trim()) && lines[1].trim().startsWith('/')) {
+        found.push({
+          channel: c.channel,
+          port: Number.parseInt(lines[0].trim(), 10),
+          wsUrl: `ws://127.0.0.1:${lines[0].trim()}${lines[1].trim()}`,
+        });
+      }
+    } catch {
+      // ignore unreadable port file
+    }
+  }
+  return found;
+}
+
 export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
   try {
     const res = spawnSyncImpl('tailscale', ['funnel', 'status'], {
@@ -385,7 +452,7 @@ export function createHubService({
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.9.2',
+        version: '0.10.0',
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),
@@ -400,6 +467,7 @@ export function createHubService({
       const cdp = await probeCdp(port, fetchJsonImpl);
       return {
         ...cdp,
+        activePorts: discoverDevToolsActivePorts(homedir(), env),
         preferences: readPreferencesSafe(),
       };
     },
@@ -653,6 +721,37 @@ export function createHubService({
       };
     },
 
+    clipboardCopy(data = {}) {
+      return copyToSystemClipboard(data.text, spawnSyncImpl);
+    },
+
+    async connectDevMode(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const detectedBase = tunnelMeta.publicUrl || detectExistingTailscaleFunnel(port, spawnSyncImpl);
+      const rawUrl = String(data.mcpUrl || (detectedBase ? `${detectedBase}/agent/mcp` : '')).trim();
+      const mcpUrl = validateHttpUrl(rawUrl, { requireHttps: true });
+      const passcode = String(data.passcode || gwMeta.passcode || '').trim();
+      const appName = String(data.appName || '').trim().slice(0, 64);
+
+      const args = ['devmode-connect', '--url', mcpUrl, '--json'];
+      if (passcode) args.push('--passcode', passcode);
+      if (appName) args.push('--app-name', appName);
+
+      const activePorts = discoverDevToolsActivePorts(homedir(), env);
+      const chromePort = activePorts.find(p => p.channel === 'chrome');
+      if (chromePort?.wsUrl) {
+        args.push('--cdp-url', chromePort.wsUrl);
+      }
+
+      const res = await runCli(args, 75000);
+      const raw = (res.stdout || res.stderr || '').trim();
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return { ok: false, error: raw || 'Unexpected devmode-connect output', steps: [] };
+      }
+    },
+
     async askGemini(data = {}) {
       const prompt = String(data.prompt || '').trim();
       if (!prompt) {
@@ -660,6 +759,11 @@ export function createHubService({
       }
       const args = ['ask', prompt, '--json'];
       if (data.closeTab !== false) args.push('--close');
+      const activePorts = discoverDevToolsActivePorts(homedir(), env);
+      const chromePort = activePorts.find(p => p.channel === 'chrome');
+      if (chromePort?.wsUrl) {
+        args.push('--channel', 'chrome', '--cdp-url', chromePort.wsUrl);
+      }
       const res = await runCli(args, 120000);
       const raw = res.stdout.trim();
       try {

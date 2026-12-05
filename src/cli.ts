@@ -13,6 +13,7 @@ import { loadPreferences, normalizeChannel, normalizeProfileMode, savePreference
 import { getDefaultSecurityPolicy } from "./security.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
+import { connectGeminiDevMode } from "./recipes/gemini-devmode.js";
 import {
   getBundledSkillsRoot,
   installBundledSkills,
@@ -88,6 +89,7 @@ COMMANDS:
   serve       Start the MCP server (default command when omitted)
   gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + /agent/mcp + upstreams)
   ask         Query logged-in Gemini Web in 1 deterministic call with 0 local LLM tokens
+  devmode-connect  One-click deterministic setup of Gemini Developer Mode custom MCP app via CDP
   antigravity Install, check, or remove the Antigravity 2.0 native plugin (Sidecar + MCP + Skill)
   skill       List, inspect, or install bundled agent skills (gemini-local-control)
   setup       Print copy-paste MCP config snippets for all supported agents (incl. Gemini)
@@ -494,6 +496,31 @@ async function main(): Promise<void> {
 
     console.error(`Unknown skill subcommand "${sub}". Supported: list, install, show, path`);
     process.exitCode = 1;
+    return;
+  }
+
+  if (command === "devmode-connect") {
+    const mcpUrl = typeof flags.url === "string" ? flags.url : positional[1] || "";
+    const passcode = typeof flags.passcode === "string" ? flags.passcode : "";
+    const appName = typeof flags["app-name"] === "string" ? flags["app-name"] : undefined;
+    const cdpWsUrl = typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined;
+    const timeoutMs = typeof flags.timeout === "string" ? Number(flags.timeout) : undefined;
+    if (!mcpUrl) {
+      console.error('Usage: local-browser-mcp devmode-connect --url "https://<host>/agent/mcp" --passcode "<code>" [--app-name "<name>"] [--json]');
+      process.exitCode = 1;
+      return;
+    }
+    const result = await connectGeminiDevMode({ mcpUrl, passcode, appName, cdpWsUrl, timeoutMs });
+    if (flags.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.ok) {
+      console.log(`[ok] Connected Gemini DevMode app "${result.appName}" -> ${result.mcpUrl}`);
+      console.log(`Steps: ${result.steps.join(" -> ")}`);
+    } else {
+      console.error(`[error] ${result.error || result.needsManualStep || "DevMode connect failed"}`);
+      console.error(`Steps: ${result.steps.join(" -> ")}`);
+    }
+    if (!result.ok) process.exitCode = 1;
     return;
   }
 

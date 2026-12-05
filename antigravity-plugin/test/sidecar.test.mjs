@@ -7,8 +7,10 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  copyToSystemClipboard,
   createHubService,
   detectLocalTools,
+  discoverDevToolsActivePorts,
   extractTunnelUrl,
   probeCdp,
   stripProxyEnv,
@@ -158,6 +160,17 @@ test('CDP probe, public OAuth self-check, and CLI tool matrix work cleanly', asy
   assert.equal(tools.find(t => t.name === 'codex')?.available, true);
   assert.equal(tools.find(t => t.name === 'agy')?.available, true);
   assert.equal(tools.find(t => t.name === 'claude')?.available, false);
+
+  let clipInput = '';
+  const clipRes = copyToSystemClipboard('https://demo.ts.net:8443/agent/mcp', (bin, _args, opts) => {
+    clipInput = opts.input;
+    assert.equal(opts.shell, false);
+    return { status: 0, stdout: '', stderr: '' };
+  });
+  assert.equal(clipRes.ok, true);
+  assert.equal(clipInput, 'https://demo.ts.net:8443/agent/mcp');
+  assert.throws(() => copyToSystemClipboard(''));
+  assert.ok(Array.isArray(discoverDevToolsActivePorts()));
 });
 
 test('sidecar inline UI script compiles cleanly and uses isolated --lbm-* CSS variables', () => {

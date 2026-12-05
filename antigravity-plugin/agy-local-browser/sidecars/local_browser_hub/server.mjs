@@ -102,6 +102,8 @@ export async function startServer({
   registerPostOnly('/api/tunnel/verify', data => activeService.verifyTunnel(data));
   registerPostOnly('/api/tools/detect', () => activeService.detectTools());
   registerPostOnly('/api/gemini/ask', data => activeService.askGemini(data));
+  registerPostOnly('/api/devmode/connect', data => activeService.connectDevMode(data));
+  registerPostOnly('/api/clipboard/copy', data => activeService.clipboardCopy(data));
 
   await app.run();
   return { app, service: activeService };

@@ -286,9 +286,15 @@ export function createSidecarHtml() {
         <button id="stopTunnelBtn" class="danger" type="button" data-i18n="stopTunnel">关闭隧道</button>
       </div>
       <div id="tunnelEndpoints"></div>
+      <div class="grid" style="margin-top:6px;">
+        <div class="field full">
+          <label data-i18n="appNameLabel">Gemini 自定义 App 名称 (避免重名冲突，留空自动处理)</label>
+          <input id="devAppName" placeholder="Local Agent Bridge">
+        </div>
+      </div>
       <div class="row" style="margin-top:6px;">
         <button id="verifyTunnelBtn" type="button" data-i18n="verifyTunnel">公网 OAuth 自检</button>
-        <button id="askConnectGeminiBtn" type="button" data-i18n="askConnectGemini">让 Agent 配好 Gemini DevMode</button>
+        <button id="autoConnectDevModeBtn" class="primary" type="button" data-i18n="autoConnectDevMode">一键自动接入 Gemini DevMode</button>
       </div>
       <div id="verifyResult" class="muted" style="margin-top:6px;"></div>
     </div>
@@ -409,7 +415,8 @@ export function createSidecarHtml() {
       startTunnel: '开启公网隧道',
       stopTunnel: '关闭隧道',
       verifyTunnel: '公网 OAuth 自检',
-      askConnectGemini: '让 Agent 配好 Gemini DevMode',
+      autoConnectDevMode: '一键自动接入 Gemini DevMode',
+      appNameLabel: 'Gemini 自定义 App 名称 (防重名冲突，留空自动处理)',
       browserTitle: '本机真实 Chrome / Edge / Brave (CDP)',
       channel: '浏览器通道',
       startUrl: '初始网址 (可选)',
@@ -442,7 +449,8 @@ export function createSidecarHtml() {
       startTunnel: 'Start Tunnel',
       stopTunnel: 'Stop Tunnel',
       verifyTunnel: 'Verify Public OAuth',
-      askConnectGemini: 'Ask Agent to Link Gemini DevMode',
+      autoConnectDevMode: '1-Click Auto-Link Gemini DevMode',
+      appNameLabel: 'Custom App Name in Gemini (auto-deduplicated if blank)',
       browserTitle: 'Local Chrome / Edge / Brave (CDP)',
       channel: 'Channel',
       startUrl: 'Initial URL (optional)',
@@ -571,12 +579,40 @@ export function createSidecarHtml() {
     }
   }
 
-  function copyText(text) {
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(
-      () => showToast(lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok'),
-      () => showToast(lang === 'zh' ? '复制失败，请手动选中复制' : 'Copy failed', 'warn')
-    );
+  async function copyText(text) {
+    const val = String(text ?? '');
+    if (!val) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(val);
+        showToast(lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok');
+        return;
+      }
+    } catch {
+      // Sandboxed webview iframe blocks navigator.clipboard; fall through cleanly
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      if (ok) {
+        showToast(lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok');
+        return;
+      }
+    } catch {
+      // Fall back to OS-native clipboard bridge
+    }
+    try {
+      await api('/api/clipboard/copy', { text: val });
+      showToast(lang === 'zh' ? '已复制到系统剪贴板' : 'Copied to OS clipboard', 'ok');
+    } catch (err) {
+      showToast((lang === 'zh' ? '复制失败: ' : 'Copy failed: ') + err.message, 'err');
+    }
   }
 
   function makeKvRow(title, value, badgeText) {
@@ -693,15 +729,20 @@ export function createSidecarHtml() {
       b.textContent = 'OFFLINE :' + cdp.port;
       b.className = 'pill warn';
       sum.textContent = lang === 'zh'
-        ? ('127.0.0.1:' + cdp.port + ' 未检测到 CDP 浏览器，可点击“启动隔离科研浏览器”一键拉起。')
-        : ('No CDP browser detected on 127.0.0.1:' + cdp.port);
-      return;
+        ? ('127.0.0.1:' + cdp.port + ' 未检测到 HTTP CDP 浏览器，可点击“启动隔离科研浏览器”一键拉起。')
+        : ('No HTTP CDP browser detected on 127.0.0.1:' + cdp.port);
+    } else {
+      b.textContent = 'ONLINE :' + cdp.port;
+      b.className = 'pill ok';
+      sum.textContent = cdp.browser + ' · ' + cdp.tabs.length + (lang === 'zh' ? ' 个页面标签' : ' open tabs');
+      for (const tab of cdp.tabs.slice(0, 8)) {
+        wrap.appendChild(makeKvRow(tab.title || '(untitled)', tab.url, tab.isGemini ? 'GEMINI' : ''));
+      }
     }
-    b.textContent = 'ONLINE :' + cdp.port;
-    b.className = 'pill ok';
-    sum.textContent = cdp.browser + ' · ' + cdp.tabs.length + (lang === 'zh' ? ' 个页面标签' : ' open tabs');
-    for (const tab of cdp.tabs.slice(0, 8)) {
-      wrap.appendChild(makeKvRow(tab.title || '(untitled)', tab.url, tab.isGemini ? 'GEMINI' : ''));
+    if (Array.isArray(cdp.activePorts) && cdp.activePorts.length > 0) {
+      for (const ap of cdp.activePorts) {
+        wrap.appendChild(makeKvRow('Live ' + ap.channel.toUpperCase() + ' DevToolsActivePort', ap.wsUrl, 'WS :' + ap.port));
+      }
     }
   }
 
@@ -859,11 +900,34 @@ export function createSidecarHtml() {
     }
   });
 
-  $('askConnectGeminiBtn').addEventListener('click', () => {
+  $('autoConnectDevModeBtn').addEventListener('click', async () => {
+    const btn = $('autoConnectDevModeBtn');
     const tun = (lastGatewayState && lastGatewayState.tunnel) || {};
-    const urlHint = tun.agentMcpUrl ? ('公网 MCP 地址为 ' + tun.agentMcpUrl + '，') : '';
-    const passHint = (lastGatewayState && lastGatewayState.passcode) ? ('本地 OAuth 授权口令为 ' + lastGatewayState.passcode + '，') : '';
-    sendToAgent('请按 gemini-local-control 技能，帮我在网页版 Gemini Developer Mode（https://gemini.google.com/devmode）中接入我的本地网关：' + urlHint + passHint + '并做一次只读冒烟测试确认零本地额度跑通。');
+    const mcpUrl = tun.agentMcpUrl || '';
+    const passcode = $('gwPasscode').value.trim() || (lastGatewayState && lastGatewayState.passcode) || '';
+    const appName = $('devAppName').value.trim();
+    if (!mcpUrl) {
+      showToast(lang === 'zh' ? '请先启动网关并确认公网 HTTPS 隧道在线' : 'Start gateway and public HTTPS tunnel first', 'warn');
+      return;
+    }
+    btn.disabled = true;
+    $('verifyResult').textContent = lang === 'zh' ? '正在执行全自动 CDP 接入（识别英文账号 → 填表 → 勾选 → OAuth 授权 → 保存）...' : 'Running deterministic CDP DevMode setup...';
+    try {
+      const res = await api('/api/devmode/connect', {
+        port: Number.parseInt($('gwPort').value || '8768', 10),
+        mcpUrl,
+        passcode,
+        appName,
+      });
+      const stepStr = Array.isArray(res.steps) ? res.steps.join(' -> ') : '';
+      $('verifyResult').textContent = '[OK] App "' + res.appName + '" connected! Steps: ' + stepStr;
+      showToast((lang === 'zh' ? '已一键接入 Gemini DevMode: ' : 'Connected Gemini DevMode: ') + res.appName, 'ok');
+    } catch (err) {
+      $('verifyResult').textContent = '[WARN] ' + err.message;
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $('probeCdpBtn').addEventListener('click', async () => {
