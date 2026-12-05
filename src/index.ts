@@ -89,6 +89,8 @@ export {
   detectLocalCliTools,
   resolveConfinedPath,
   isSensitiveFilename,
+  buildAgentCommandSpec,
+  escapeWindowsCmdArg,
 } from "./agent-bridge.js";
 export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
 export {

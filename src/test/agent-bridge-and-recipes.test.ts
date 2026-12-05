@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   cleanGeminiChrome,
+  buildAgentCommandSpec,
+  escapeWindowsCmdArg,
   isSensitiveFilename,
   LocalAgentBridgeManager,
   resolveConfinedPath,
@@ -159,4 +161,42 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
 test("cleanGeminiChrome strips Gemini header prefix cleanly", () => {
   assert.equal(cleanGeminiChrome("Gemini 说\n\n光电效应是光撞出电子。\n\n\n第二段"), "光电效应是光撞出电子。\n\n第二段");
   assert.equal(cleanGeminiChrome("Gemini said\n\nPhotoelectric effect."), "Photoelectric effect.");
+});
+
+test("buildAgentCommandSpec pipes codex/claude/dsh prompts via stdin, configures agy --print, and escapes Windows cmd args", () => {
+  const prompt = 'Create md-toc.mjs with >=6 tests & "quotes"\nsecond line';
+  const codexSpec = buildAgentCommandSpec("codex", prompt);
+  assert.equal(codexSpec.bin, "codex");
+  assert.deepEqual(codexSpec.args, ["exec", "--approve-for-me", "--skip-git-repo-check", "-"]);
+  assert.equal(codexSpec.stdinPrompt, prompt);
+
+  const claudeSpec = buildAgentCommandSpec("claude", prompt);
+  assert.equal(claudeSpec.bin, "claude");
+  assert.deepEqual(claudeSpec.args, ["-p"]);
+  assert.equal(claudeSpec.stdinPrompt, prompt);
+
+  const dshSpec = buildAgentCommandSpec("dsh", prompt);
+  assert.equal(dshSpec.bin, "dsh");
+  assert.deepEqual(dshSpec.args, [
+    "--profile",
+    "headless",
+    "--permission-mode",
+    "workspace-write",
+    "--approval-policy",
+    "never",
+    "-",
+  ]);
+  assert.equal(dshSpec.stdinPrompt, prompt);
+
+  const agySpec = buildAgentCommandSpec("agy", prompt);
+  assert.equal(agySpec.bin, "agy");
+  assert.deepEqual(agySpec.args, ["--mode", "auto", "--print", prompt]);
+  assert.equal(agySpec.stdinPrompt, undefined);
+
+  assert.equal(escapeWindowsCmdArg("--skip-git-repo-check"), "--skip-git-repo-check");
+  assert.equal(escapeWindowsCmdArg("-"), "-");
+  assert.equal(
+    escapeWindowsCmdArg('Create a tool with >=6 tests & %TEMP% "ok"\nline2'),
+    '"Create a tool with >=6 tests & %%TEMP%% \\"ok\\" line2"'
+  );
 });

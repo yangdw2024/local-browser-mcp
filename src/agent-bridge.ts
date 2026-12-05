@@ -190,6 +190,68 @@ export function detectLocalCliTools(): DetectedCliTool[] {
   });
 }
 
+export interface AgentCommandSpec {
+  bin: string;
+  args: string[];
+  stdinPrompt?: string;
+  useShell?: boolean;
+}
+
+/**
+ * Escapes an argument for Windows cmd.exe when spawning .cmd shims with shell: true.
+ */
+export function escapeWindowsCmdArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
+  const sanitized = arg.replace(/\r?\n/g, " ");
+  const escaped = sanitized
+    .replace(/(\\*)\"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1")
+    .replace(/%/g, "%%");
+  return `"${escaped}"`;
+}
+
+export function buildAgentCommandSpec(agent: LocalAgentKind, prompt: string): AgentCommandSpec {
+  if (agent === "codex") {
+    return {
+      bin: "codex",
+      args: ["exec", "--approve-for-me", "--skip-git-repo-check", "-"],
+      stdinPrompt: prompt,
+    };
+  }
+  if (agent === "claude") {
+    return {
+      bin: "claude",
+      args: ["-p"],
+      stdinPrompt: prompt,
+    };
+  }
+  if (agent === "dsh") {
+    return {
+      bin: "dsh",
+      args: ["--profile", "headless", "--permission-mode", "workspace-write", "--approval-policy", "never", "-"],
+      stdinPrompt: prompt,
+    };
+  }
+  if (agent === "agy") {
+    return {
+      bin: "agy",
+      args: ["--mode", "auto", "--print", prompt],
+    };
+  }
+  if (agent === "gemini") {
+    return { bin: "gemini", args: ["-p", prompt] };
+  }
+  if (agent === "opencode") {
+    return { bin: "opencode", args: ["run", prompt] };
+  }
+  return {
+    bin: prompt,
+    args: [],
+    useShell: true,
+  };
+}
+
 function appendBoundedLog(current: string, chunk: string): string {
   const combined = current + chunk;
   if (combined.length <= MAX_LOG_CHARS) return combined;
@@ -455,33 +517,29 @@ export class LocalAgentBridgeManager {
     );
 
     let child: ChildProcess;
-    const spawnAgentCli = (bin: string, args: string[]) =>
-      spawn(bin, args, {
-        cwd,
-        shell: process.platform === "win32",
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-    if (opts.agent === "codex") {
-      child = spawnAgentCli("codex", ["exec", opts.prompt]);
-    } else if (opts.agent === "claude") {
-      child = spawnAgentCli("claude", ["-p", opts.prompt]);
-    } else if (opts.agent === "dsh") {
-      child = spawnAgentCli("dsh", ["run", opts.prompt]);
-    } else if (opts.agent === "agy") {
-      child = spawnAgentCli("agy", ["chat", opts.prompt]);
-    } else if (opts.agent === "gemini") {
-      child = spawnAgentCli("gemini", ["-p", opts.prompt]);
-    } else if (opts.agent === "opencode") {
-      child = spawnAgentCli("opencode", ["run", opts.prompt]);
-    } else {
+    const spec = buildAgentCommandSpec(opts.agent, opts.prompt);
+    if (spec.useShell) {
       child = spawn(opts.prompt, {
         cwd,
         shell: true,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
+    } else {
+      const isWin = process.platform === "win32";
+      const spawnArgs = isWin ? spec.args.map(escapeWindowsCmdArg) : spec.args;
+      child = spawn(spec.bin, spawnArgs, {
+        cwd,
+        shell: isWin,
+        windowsHide: true,
+        stdio: [spec.stdinPrompt !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+      if (spec.stdinPrompt !== undefined && child.stdin) {
+        child.stdin.on("error", () => {
+          // ignore EPIPE if child exits before consuming stdin
+        });
+        child.stdin.end(spec.stdinPrompt, "utf8");
+      }
     }
 
     const record: InternalTaskRecord = {
