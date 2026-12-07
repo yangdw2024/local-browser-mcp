@@ -5,6 +5,7 @@
 [![CI](https://github.com/yangdw2024/local-browser-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/yangdw2024/local-browser-mcp/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/local-browser-mcp.svg)](https://www.npmjs.com/package/local-browser-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24932732.svg)](https://doi.org/10.5281/zenodo.24932732)
 
 **Least-privilege MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI agents (**DeepSeek Harness, OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor**) to a local Chrome, Edge, or Brave browser over CDP — designed for **local assistance on sessions you have already legitimately logged into and authorized** (such as university library portals, WebVPN, and academic publishers).
 
