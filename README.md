@@ -8,6 +8,8 @@
 
 **Least-privilege MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI agents (**DeepSeek Harness, OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor**) to a local Chrome, Edge, or Brave browser over CDP — designed for **local assistance on sessions you have already legitimately logged into and authorized** (such as university library portals, WebVPN, and academic publishers).
 
+![Antigravity 2.0 Sidecar & OAuth 2.1 Multi-Client Gateway Demo](docs/media/demo.gif)
+
 ![Demo](./docs/demo.gif)
 
 ---
