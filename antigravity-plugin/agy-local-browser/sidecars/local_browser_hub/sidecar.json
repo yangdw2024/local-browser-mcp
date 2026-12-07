@@ -1,5 +1,4 @@
 {
-  "id": "local_browser_hub",
   "command": "node",
   "args": ["server.mjs"],
   "has_web_ui": true,
