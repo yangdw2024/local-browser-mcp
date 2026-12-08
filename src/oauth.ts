@@ -287,9 +287,19 @@ export class HttpAuthController {
 
   sendUnauthorized(req: http.IncomingMessage, res: http.ServerResponse, reason?: string): void {
     const issuer = this.resolveIssuer(req);
+    let resourcePath = "/mcp";
+    try {
+      const reqUrl = new URL(req.url ?? "/mcp", "http://127.0.0.1");
+      const norm = reqUrl.pathname.replace(/\/+$/, "");
+      if (norm && norm !== "/") {
+        resourcePath = norm;
+      }
+    } catch {
+      // fallback to /mcp
+    }
     const challenge =
       this.mode === "oauth"
-        ? `Bearer realm="local-browser-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource"`
+        ? `Bearer realm="local-browser-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource${resourcePath}"`
         : `Bearer realm="local-browser-mcp"`;
     sendJson(
       res,
@@ -334,8 +344,14 @@ export class HttpAuthController {
       return true;
     }
 
-    // RFC 8414: OAuth 2.0 Authorization Server Metadata
-    if (req.method === "GET" && p === "/.well-known/oauth-authorization-server") {
+    // RFC 8414: OAuth 2.0 Authorization Server Metadata (root, path-inserted, and OpenID discovery aliases)
+    if (
+      req.method === "GET" &&
+      (p === "/.well-known/oauth-authorization-server" ||
+        p.startsWith("/.well-known/oauth-authorization-server/") ||
+        p === "/.well-known/openid-configuration" ||
+        p.startsWith("/.well-known/openid-configuration/"))
+    ) {
       const issuer = this.resolveIssuer(req);
       sendJson(res, 200, {
         issuer,

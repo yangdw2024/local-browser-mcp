@@ -250,8 +250,20 @@ export async function startMcpGateway(
   }
 
   const hostCheckConfig = { host: gatewayConfig.host, httpAuth: { ...gatewayConfig.auth, publicUrl: gatewayConfig.auth.publicUrl ?? gatewayConfig.publicUrl } };
+  const accessLogPath = path.join(os.homedir(), ".local-browser-mcp", "gateway-access.log");
 
   const httpServer = http.createServer(async (req, res) => {
+    const reqStartMs = Date.now();
+    const rawPath = (req.url ?? "/").split("?")[0];
+    res.on("finish", () => {
+      try {
+        const line = `${new Date().toISOString()} ${req.method ?? "?"} ${rawPath} -> ${res.statusCode} (${Date.now() - reqStartMs}ms) host=${req.headers.host ?? "-"} ua=${String(req.headers["user-agent"] ?? "-").slice(0, 60)}\n`;
+        fs.mkdirSync(path.dirname(accessLogPath), { recursive: true });
+        fs.appendFileSync(accessLogPath, line, "utf8");
+      } catch {
+        // never fail requests on diagnostic log write
+      }
+    });
     try {
       if (!isHostAllowedForHttp(req.headers.host, hostCheckConfig)) {
         res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
@@ -404,6 +416,14 @@ export async function startMcpGateway(
   await new Promise<void>((resolve) => {
     httpServer.listen(gatewayConfig.port, gatewayConfig.host, () => resolve());
   });
+
+  // Pre-warm configured stdio upstreams in the background so first remote MCP handshake never hits cold-start timeout
+  for (const [slug, proxy] of upstreams.entries()) {
+    void proxy.ensureConnected().then(
+      () => console.error(`[local-browser-mcp] Pre-warmed upstream /${slug}/mcp`),
+      (err) => console.error(`[local-browser-mcp] Upstream /${slug}/mcp pre-warm deferred: ${err instanceof Error ? err.message : String(err)}`)
+    );
+  }
 
   const addr = httpServer.address() as AddressInfo;
   const listenPort = addr?.port ?? gatewayConfig.port;

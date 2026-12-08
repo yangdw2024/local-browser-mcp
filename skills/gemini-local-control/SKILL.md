@@ -141,3 +141,27 @@ npx -y local-browser-mcp ask "用一句话总结固态电解质的核心挑战" 
 - **安全与退场清理**：
   - 写操作（`local_write_file`、`local_run_command`、`agent_dispatch_task`）均标注 `destructiveHint: true`，Gemini 会弹出人工确认卡片后再执行。
   - 若使用临时 `trycloudflare.com` 隧道测试完毕，提醒用户按需停止后台网关与 `cloudflared` 进程，避免公网入口长期闲置。
+
+---
+
+## 6. Agent-First 零税率 CLI 原语、Site Adapters 与两段式扫码接管（v0.12.0）
+
+- **纯 CLI 浏览器原语（0 MCP Schema 税，统一 `{ok, data, error}` JSON 契约，完整复用 `DEFAULT_DENY_PATTERNS` 与 `research-strict` 护栏）**：
+  ```bash
+  local-browser-mcp doctor --json
+  local-browser-mcp tabs --json
+  local-browser-mcp open https://arxiv.org/abs/2301.00001 --new-tab --json
+  local-browser-mcp read --mode text --json
+  local-browser-mcp screenshot --out preview.png --json
+  local-browser-mcp network --limit 20 --json
+  ```
+- **轻量本地 Site Adapters（`~/.local-browser-mcp/adapters/`）**：
+  ```bash
+  local-browser-mcp adapter list --json
+  local-browser-mcp adapter init my-journal --domain arxiv.org --url "https://arxiv.org/abs/{{id}}" --json
+  local-browser-mcp adapter check my-journal --json
+  local-browser-mcp adapter test crossref-doi --arg doi=10.1038/s41586-020-2649-2 --dry-run --json
+  ```
+- **两段式扫码 / 人机验证接管（`--begin` → 干净二维码图 + TTL → `--complete` 串行校验）**：
+  - CLI：`local-browser-mcp wait-for-human --begin --qr-selector ".qrcode" --ttl-sec 180 --json`，扫码完成后执行 `local-browser-mcp wait-for-human --complete --url-contains "/dashboard" --json`。
+  - MCP：`browser_wait_for_human({ stage: "begin", qr_selector: ".qrcode", ttl_sec: 180 })` 直接向手机端/网页端 Gemini 返回干净二维码图片与过期倒计时，扫码后调 `browser_wait_for_human({ stage: "complete" })`。

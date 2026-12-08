@@ -1,0 +1,19 @@
+{
+  "name": "arxiv-abs",
+  "version": "1.0.0",
+  "description": "Public read-only arXiv abstract metadata adapter (title, authors, abstract)",
+  "domain": "arxiv.org",
+  "allowedHosts": ["arxiv.org"],
+  "readOnly": true,
+  "mode": "cdp-extract",
+  "urlTemplate": "https://arxiv.org/abs/{{id}}",
+  "extract": {
+    "title": "h1.title",
+    "authors": ".authors a",
+    "abstract": "blockquote.abstract",
+    "dateline": ".dateline"
+  },
+  "sampleArgs": {
+    "id": "2301.00001"
+  }
+}

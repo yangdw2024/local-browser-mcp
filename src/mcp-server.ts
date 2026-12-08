@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.11.0";
+export const PACKAGE_VERSION = "0.12.0";
 
 const httpUrlSchema = z
   .string()
@@ -491,7 +491,7 @@ export function buildBrowserToolSpecs(
     {
       title: "Wait for Human Verification",
       description:
-        "Bring the tab to focus so the user can complete a human verification / CAPTCHA / institutional SSO login in their local browser. In remote HTTP mode (or when non_blocking=true), returns immediately with status 'waiting_for_human' to avoid HTTP gateway timeouts.",
+        "Bring the tab to focus so the user can complete a human verification / CAPTCHA / QR scan / institutional SSO login. Supports two-stage handoff: stage='begin' returns a clean QR/captcha screenshot + TTL so mobile/web callers can scan directly; stage='complete' verifies completion. When stage is omitted in remote HTTP mode (or non_blocking=true), returns immediately with status 'waiting_for_human'.",
       inputSchema: {
         tab_id: z.string().optional().describe("Target tab id."),
         reason: z.string().optional().describe("Short explanation of what the user needs to complete."),
@@ -502,6 +502,9 @@ export function buildBrowserToolSpecs(
           .boolean()
           .optional()
           .describe("Return immediately with status='waiting_for_human' if still pending (defaults to true in remote HTTP mode)."),
+        stage: z.enum(["begin", "complete"]).optional().describe("Two-stage QR/CAPTCHA handoff: 'begin' captures clean QR PNG + TTL; 'complete' verifies completion."),
+        qr_selector: z.string().optional().describe("Optional CSS selector of the QR code/verification box to crop tightly during stage='begin'."),
+        ttl_sec: z.number().int().min(10).max(900).optional().describe("TTL hint in seconds for stage='begin' (default: 180)."),
       },
       annotations: INTERACTIVE_NON_DESTRUCTIVE,
     },
@@ -514,7 +517,19 @@ export function buildBrowserToolSpecs(
           selector: args.selector,
           timeoutMs: args.timeout_ms,
           nonBlocking: args.non_blocking ?? isRemoteHttp,
+          stage: args.stage,
+          qrSelector: args.qr_selector,
+          ttlSec: args.ttl_sec,
         });
+        if (res.imageBase64) {
+          const { imageBase64, ...meta } = res;
+          return {
+            content: [
+              { type: "text" as const, text: JSON.stringify(meta, null, 2) },
+              { type: "image" as const, data: imageBase64, mimeType: res.mimeType ?? "image/png" },
+            ],
+          };
+        }
         return okJson(res);
       } catch (err) {
         return errResult(err);

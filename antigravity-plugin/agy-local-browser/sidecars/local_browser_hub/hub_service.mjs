@@ -242,6 +242,9 @@ export function detectLocalTools(spawnSyncImpl = spawnSync) {
     { name: 'agy', role: 'agent', label: 'Antigravity CLI' },
     { name: 'gemini', role: 'agent', label: 'Gemini CLI' },
     { name: 'opencode', role: 'agent', label: 'OpenCode CLI' },
+    { name: 'cli-hub', role: 'cli', label: 'CLI-Hub Registry' },
+    { name: 'douyin-open-cli', role: 'cli', label: 'Douyin Open CLI' },
+    { name: 'omni-desktop', role: 'cli', label: 'Omni Desktop CLI' },
     { name: 'cloudflared', role: 'tunnel', label: 'Cloudflare Tunnel' },
     { name: 'tailscale', role: 'tunnel', label: 'Tailscale Funnel' },
     { name: 'git', role: 'runtime', label: 'Git' },
@@ -452,7 +455,7 @@ export function createHubService({
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.11.0',
+        version: '0.12.0',
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),

@@ -1,0 +1,20 @@
+{
+  "name": "crossref-doi",
+  "version": "1.0.0",
+  "description": "Public read-only Crossref REST API metadata adapter by DOI",
+  "domain": "api.crossref.org",
+  "allowedHosts": ["api.crossref.org"],
+  "readOnly": true,
+  "mode": "fetch-json",
+  "urlTemplate": "https://api.crossref.org/works/{{doi}}",
+  "extract": {
+    "doi": "message.DOI",
+    "title": "message.title.0",
+    "journal": "message.container-title.0",
+    "publisher": "message.publisher",
+    "type": "message.type"
+  },
+  "sampleArgs": {
+    "doi": "10.1038/s41586-020-2649-2"
+  }
+}

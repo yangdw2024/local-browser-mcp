@@ -106,6 +106,19 @@ export {
   installBundledSkills,
   registerBundledSkillsWithDsh,
 } from "./skill-installer.js";
+export {
+  getAdaptersDir,
+  getBundledAdaptersDir,
+  assertValidAdapterName,
+  renderUrlTemplate,
+  validateAdapterSpec,
+  listAdapters,
+  resolveAdapterFile,
+  initAdapter,
+  checkAdapter,
+  runAdapter,
+} from "./adapters.js";
+export type * from "./adapters.js";
 export type * from "./types.js";
 export type * from "./auto-installer.js";
 export type * from "./gui-wizard.js";

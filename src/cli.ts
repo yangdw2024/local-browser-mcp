@@ -39,6 +39,7 @@ import {
   type ManagedClientId,
 } from "./auto-installer.js";
 import { startGuiWizard } from "./gui-wizard.js";
+import { checkAdapter, initAdapter, listAdapters, runAdapter } from "./adapters.js";
 import type { HttpAuthMode, SecurityMode, ServerConfig, WritePolicy } from "./types.js";
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -90,6 +91,15 @@ COMMANDS:
   serve       Start the MCP server (default command when omitted)
   gateway     Start path-routed Multi-MCP Gateway (OAuth 2.1 + /browser/mcp + /agent/mcp + upstreams)
   ask         Query logged-in Gemini Web in 1 deterministic call with 0 local LLM tokens
+  open        Navigate to URL in local/research browser (--json)
+  read        Extract text, DOM snapshot, or links from active tab (--json)
+  click       Click element by CSS selector or ref under write-policy guardrails (--json)
+  type        Type text into element under write-policy guardrails (--json)
+  screenshot  Capture PNG screenshot of tab (--json)
+  network     Read captured network requests (--json)
+  tabs        List open browser tabs (--json)
+  wait-for-human  Two-stage QR / human verification handoff (--begin / --complete --json)
+  adapter     Manage local read-only Site Adapters (list | init | check | test --json)
   devmode-connect  One-click deterministic setup of Gemini Developer Mode custom MCP app via CDP
   antigravity Install, check, or remove the Antigravity 2.0 native plugin (Sidecar + MCP + Skill)
   skill       List, inspect, or install bundled agent skills (gemini-local-control)
@@ -203,6 +213,44 @@ function resolveTargetClients(
     return detected.filter((c) => c.configured).map((c) => c.id);
   }
   return detected.filter((c) => c.detected || c.configured).map((c) => c.id);
+}
+
+function emitJsonOk(data: unknown): void {
+  console.log(JSON.stringify({ ok: true, data }, null, 2));
+}
+
+function emitJsonErr(code: string, message: string, hint = ""): void {
+  console.log(JSON.stringify({ ok: false, error: { code, message, hint } }, null, 2));
+}
+
+function buildCliBrowserManager(flags: Record<string, string | boolean>): LocalBrowserManager {
+  const securityOverride: Partial<{ mode: SecurityMode; writePolicy: WritePolicy }> = {};
+  if (typeof flags["security-mode"] === "string") {
+    securityOverride.mode = flags["security-mode"] as SecurityMode;
+  }
+  if (typeof flags["write-policy"] === "string") {
+    securityOverride.writePolicy = flags["write-policy"] as WritePolicy;
+  }
+  const config = createDefaultConfig({
+    cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,
+    autoLaunch: flags["no-auto-launch"] === true ? false : true,
+    profileMode: flags.research === true ? "research" : undefined,
+    browserChannel: typeof flags.channel === "string" ? (flags.channel as ServerConfig["browserChannel"]) : undefined,
+    downloadDir: typeof flags["download-dir"] === "string" ? flags["download-dir"] : undefined,
+    security: Object.keys(securityOverride).length > 0 ? securityOverride : undefined,
+  });
+  return new LocalBrowserManager(config);
+}
+
+function parseKeyValPairs(rawList: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const item of rawList) {
+    const eq = item.indexOf("=");
+    if (eq > 0) {
+      out[item.slice(0, eq).trim()] = item.slice(eq + 1);
+    }
+  }
+  return out;
 }
 
 async function main(): Promise<void> {
@@ -333,42 +381,41 @@ async function main(): Promise<void> {
     const ecosystem = await discoverBrowserEcosystem(cdpUrl);
     const endpoint = await resolveBrowserEndpoint(cdpUrl, ecosystem.preferences.preferredChannel, 2500);
     const clients = detectManagedClients();
-    console.log(
-      JSON.stringify(
-        {
-          version: PACKAGE_VERSION,
-          platform: process.platform,
-          node: process.version,
-          cdpUrl,
-          cdpReachable: Boolean(endpoint),
-          preferences: ecosystem.preferences,
-          securityPolicy: ecosystem.preferences.security ?? getDefaultSecurityPolicy(),
-          connectedBrowser: endpoint
-            ? {
-                source: endpoint.source,
-                profileMode: endpoint.profileMode ?? ecosystem.preferences.profileMode ?? "research",
-                browserHint: endpoint.browserHint,
-                channel: endpoint.channel,
-                wsUrl: endpoint.wsUrl,
-              }
-            : null,
-          detectedBrowsers: ecosystem.browsers,
-          diagnostics: ecosystem.diagnostics,
-          clients: clients.map((c) => ({
-            id: c.id,
-            name: c.name,
-            detected: c.detected,
-            configured: c.configured,
-            configPath: c.configPath,
-          })),
-          nextStep: endpoint
-            ? "Ready! Your local browser is reachable."
-            : buildRecoveryGuidance(cdpUrl, ecosystem.preferences.preferredChannel),
-        },
-        null,
-        2
-      )
-    );
+    const payload = {
+      version: PACKAGE_VERSION,
+      platform: process.platform,
+      node: process.version,
+      cdpUrl,
+      cdpReachable: Boolean(endpoint),
+      preferences: ecosystem.preferences,
+      securityPolicy: ecosystem.preferences.security ?? getDefaultSecurityPolicy(),
+      connectedBrowser: endpoint
+        ? {
+            source: endpoint.source,
+            profileMode: endpoint.profileMode ?? ecosystem.preferences.profileMode ?? "research",
+            browserHint: endpoint.browserHint,
+            channel: endpoint.channel,
+            wsUrl: endpoint.wsUrl,
+          }
+        : null,
+      detectedBrowsers: ecosystem.browsers,
+      diagnostics: ecosystem.diagnostics,
+      clients: clients.map((c) => ({
+        id: c.id,
+        name: c.name,
+        detected: c.detected,
+        configured: c.configured,
+        configPath: c.configPath,
+      })),
+      nextStep: endpoint
+        ? "Ready! Your local browser is reachable."
+        : buildRecoveryGuidance(cdpUrl, ecosystem.preferences.preferredChannel),
+    };
+    if (flags.json) {
+      emitJsonOk(payload);
+    } else {
+      console.log(JSON.stringify(payload, null, 2));
+    }
     return;
   }
 
@@ -524,6 +571,317 @@ async function main(): Promise<void> {
       console.error(`Steps: ${result.steps.join(" -> ")}`);
     }
     if (!result.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (command === "tabs") {
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const tabs = await manager.listTabs();
+      if (flags.json) emitJsonOk({ count: tabs.length, tabs });
+      else console.log(JSON.stringify({ count: tabs.length, tabs }, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("tabs_failed", msg, "Run 'local-browser-mcp doctor --json' to verify browser CDP.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "open") {
+    const url = typeof flags.url === "string" ? flags.url : positional[1];
+    if (!url) {
+      const msg = "Usage: local-browser-mcp open <url> [--tab <id>] [--new-tab] [--json]";
+      if (flags.json) emitJsonErr("invalid_args", msg, "Provide an http/https URL.");
+      else console.error(msg);
+      process.exitCode = 2;
+      return;
+    }
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const res = await manager.navigate(url, {
+        tabId: typeof flags.tab === "string" ? flags.tab : undefined,
+        newTab: Boolean(flags["new-tab"]),
+      });
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("open_failed", msg, "Verify URL passes security policy (not in denylist).");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "read") {
+    const mode = typeof flags.mode === "string" ? flags.mode : "text";
+    const tabId = typeof flags.tab === "string" ? flags.tab : undefined;
+    const manager = buildCliBrowserManager(flags);
+    try {
+      let res: unknown;
+      if (mode === "snapshot") {
+        res = await manager.snapshot(tabId);
+      } else if (mode === "links") {
+        res = await manager.extractLinks({ tabId });
+      } else {
+        const maxChars = typeof flags["max-chars"] === "string" ? Number(flags["max-chars"]) : undefined;
+        res = await manager.extractText({ tabId, maxChars });
+      }
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("read_failed", msg, "Ensure target tab is open and allowed by policy.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "click") {
+    const selector = typeof flags.selector === "string" ? flags.selector : positional[1];
+    const ref = typeof flags.ref === "string" ? Number(flags.ref) : undefined;
+    if (!selector && (ref === undefined || !Number.isFinite(ref))) {
+      const msg = "Usage: local-browser-mcp click <selector> [--tab <id>] [--confirm-write] [--json]";
+      if (flags.json) emitJsonErr("invalid_args", msg, "Provide CSS selector or --ref.");
+      else console.error(msg);
+      process.exitCode = 2;
+      return;
+    }
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const res = await manager.click({
+        tabId: typeof flags.tab === "string" ? flags.tab : undefined,
+        selector,
+        ref,
+        confirmWrite: Boolean(flags["confirm-write"]),
+      });
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("click_failed", msg, "Pass --confirm-write if cross-origin write guard requires confirmation.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "type") {
+    const selector = typeof flags.selector === "string" ? flags.selector : positional[1];
+    const text = typeof flags.text === "string" ? flags.text : positional.slice(2).join(" ");
+    const ref = typeof flags.ref === "string" ? Number(flags.ref) : undefined;
+    if ((!selector && (ref === undefined || !Number.isFinite(ref))) || !text) {
+      const msg = "Usage: local-browser-mcp type <selector> <text> [--tab <id>] [--submit] [--confirm-write] [--json]";
+      if (flags.json) emitJsonErr("invalid_args", msg, "Provide selector/ref and text.");
+      else console.error(msg);
+      process.exitCode = 2;
+      return;
+    }
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const tabId = typeof flags.tab === "string" ? flags.tab : undefined;
+      const res = await manager.type({
+        tabId,
+        selector,
+        ref,
+        text,
+        clearFirst: Boolean(flags.clear),
+        confirmWrite: Boolean(flags["confirm-write"]),
+      });
+      if (flags.submit) {
+        await manager.press({
+          tabId: res.tabId,
+          key: "Enter",
+          confirmWrite: Boolean(flags["confirm-write"]),
+        });
+      }
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("type_failed", msg, "Check selector and write policy.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "screenshot") {
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const shot = await manager.screenshot({
+        tabId: typeof flags.tab === "string" ? flags.tab : undefined,
+        fullPage: Boolean(flags["full-page"]),
+      });
+      let outPath: string | null = null;
+      if (typeof flags.out === "string" && flags.out.trim()) {
+        outPath = path.resolve(flags.out.trim());
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        fs.writeFileSync(outPath, Buffer.from(shot.dataBase64, "base64"));
+      }
+      const payload = outPath
+        ? { tabId: shot.tabId, mimeType: shot.mimeType, outPath, bytes: Buffer.from(shot.dataBase64, "base64").length }
+        : shot;
+      if (flags.json) emitJsonOk(payload);
+      else console.log(JSON.stringify(payload, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("screenshot_failed", msg, "Ensure browser CDP is active.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "network") {
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const limit = typeof flags.limit === "string" ? Number(flags.limit) : 50;
+      const res = await manager.getNetwork({
+        tabId: typeof flags.tab === "string" ? flags.tab : undefined,
+        limit,
+      });
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("network_failed", msg, "Ensure browser CDP is active.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "wait-for-human") {
+    const stage: "begin" | "complete" | undefined = flags.begin
+      ? "begin"
+      : flags.complete
+        ? "complete"
+        : typeof flags.stage === "string" && (flags.stage === "begin" || flags.stage === "complete")
+          ? flags.stage
+          : undefined;
+    const manager = buildCliBrowserManager(flags);
+    try {
+      const res = await manager.waitForHuman({
+        tabId: typeof flags.tab === "string" ? flags.tab : undefined,
+        reason: typeof flags.reason === "string" ? flags.reason : undefined,
+        urlContains: typeof flags["url-contains"] === "string" ? flags["url-contains"] : undefined,
+        selector: typeof flags.selector === "string" ? flags.selector : undefined,
+        qrSelector: typeof flags["qr-selector"] === "string" ? flags["qr-selector"] : undefined,
+        ttlSec: typeof flags["ttl-sec"] === "string" ? Number(flags["ttl-sec"]) : undefined,
+        outPath: typeof flags.out === "string" ? flags.out : undefined,
+        timeoutMs: typeof flags["timeout-ms"] === "string" ? Number(flags["timeout-ms"]) : undefined,
+        nonBlocking: Boolean(flags["non-blocking"]),
+        stage,
+      });
+      if (flags.json) emitJsonOk(res);
+      else console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("wait_for_human_failed", msg, "Check tab and CDP connection.");
+      else console.error(msg);
+      process.exitCode = 1;
+    } finally {
+      manager.dispose();
+    }
+    return;
+  }
+
+  if (command === "adapter") {
+    const sub = positional[1] ?? "list";
+    const dir = typeof flags.dir === "string" ? flags.dir : undefined;
+    const policy = loadPreferences().security ?? getDefaultSecurityPolicy();
+    try {
+      if (sub === "list") {
+        const res = listAdapters({ dir });
+        if (flags.json) emitJsonOk(res);
+        else console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (sub === "init") {
+        const name = typeof flags.name === "string" ? flags.name : positional[2];
+        if (!name) {
+          throw new Error("Usage: local-browser-mcp adapter init <name> [--url <template>] [--domain <host>] [--mode cdp-extract|fetch-json]");
+        }
+        const res = initAdapter({
+          name,
+          urlTemplate: typeof flags.url === "string" ? flags.url : undefined,
+          domain: typeof flags.domain === "string" ? flags.domain : undefined,
+          mode: flags.mode === "fetch-json" ? "fetch-json" : "cdp-extract",
+          dir,
+          force: Boolean(flags.force),
+          policy,
+        });
+        if (flags.json) emitJsonOk(res);
+        else console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (sub === "check") {
+        const target = typeof flags.name === "string" ? flags.name : positional[2];
+        if (!target) {
+          throw new Error("Usage: local-browser-mcp adapter check <name-or-path>");
+        }
+        const res = checkAdapter(target, { dir, policy });
+        if (!res.valid) {
+          if (flags.json) emitJsonErr("adapter_invalid", res.errors.join("; "), "Fix schema or security policy violations.");
+          else console.error(JSON.stringify(res, null, 2));
+          process.exitCode = 1;
+          return;
+        }
+        if (flags.json) emitJsonOk(res);
+        else console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      if (sub === "test" || sub === "run") {
+        const target = typeof flags.name === "string" ? flags.name : positional[2];
+        if (!target) {
+          throw new Error("Usage: local-browser-mcp adapter test <name> [--arg key=val] [--dry-run]");
+        }
+        const argPairs = typeof flags.arg === "string" ? [flags.arg] : positional.slice(3).filter((s) => s.includes("="));
+        const args = parseKeyValPairs(argPairs);
+        const dryRun = Boolean(flags["dry-run"]);
+        const checked = checkAdapter(target, { dir, policy });
+        const needsBrowser = !dryRun && checked.spec?.mode === "cdp-extract";
+        const manager = needsBrowser ? buildCliBrowserManager(flags) : undefined;
+        try {
+          const res = await runAdapter({ nameOrPath: target, args, dir, policy, dryRun, manager });
+          if (!res.ok) {
+            if (flags.json) emitJsonErr("adapter_run_failed", res.error ?? "Adapter execution failed");
+            else console.error(JSON.stringify(res, null, 2));
+            process.exitCode = 1;
+            return;
+          }
+          if (flags.json) emitJsonOk(res);
+          else console.log(JSON.stringify(res, null, 2));
+        } finally {
+          manager?.dispose();
+        }
+        return;
+      }
+      throw new Error(`Unknown adapter subcommand "${sub}". Use list | init | check | test | run.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (flags.json) emitJsonErr("adapter_error", msg, "Run 'local-browser-mcp adapter list --json'.");
+      else console.error(msg);
+      process.exitCode = 1;
+    }
     return;
   }
 

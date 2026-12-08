@@ -1396,20 +1396,29 @@ export class LocalBrowserManager {
     selector?: string;
     timeoutMs?: number;
     nonBlocking?: boolean;
+    stage?: "begin" | "complete";
+    qrSelector?: string;
+    ttlSec?: number;
+    outPath?: string;
   } = {}): Promise<{
-    status: "cleared" | "waiting_for_human" | "timed_out";
+    status: "cleared" | "waiting_for_human" | "timed_out" | "qr_ready";
+    stage?: "begin" | "complete";
     tabId: string;
     cleared: boolean;
     url: string;
     title: string;
     elapsedMs: number;
+    ttlSec?: number;
+    expiresAt?: string;
+    mimeType?: string;
+    imageBase64?: string;
+    imagePath?: string;
+    qrBounds?: { x: number; y: number; width: number; height: number } | null;
     message?: string;
   }> {
     const { session } = await this.getSession(opts.tabId);
     await this.activateTab(session.targetId);
 
-    const nonBlocking = Boolean(opts.nonBlocking);
-    const timeoutMs = nonBlocking ? 0 : (opts.timeoutMs ?? 120000);
     const start = Date.now();
     const selJson = JSON.stringify(opts.selector ?? null);
     const urlSubJson = JSON.stringify(opts.urlContains ?? null);
@@ -1447,6 +1456,98 @@ export class LocalBrowserManager {
           };
         })()`
       );
+
+    if (opts.stage === "begin") {
+      const state = await checkOnce();
+      const ttlSec = Math.min(Math.max(10, opts.ttlSec ?? 180), 900);
+      const qrSelJson = JSON.stringify(opts.qrSelector ?? null);
+      const qrBounds = await this.evalExpression<{ x: number; y: number; width: number; height: number } | null>(
+        session,
+        `(() => {
+          const explicit = ${qrSelJson};
+          const candidates = explicit
+            ? [document.querySelector(explicit)]
+            : Array.from(document.querySelectorAll('canvas, img[src*="qr" i], img[alt*="qr" i], img[alt*="二维"], .qrcode, #qrcode, [class*="qrcode"]'));
+          for (const el of candidates) {
+            if (!el) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width >= 64 && r.height >= 64 && r.width <= 720 && r.height <= 720) {
+              const pad = 16;
+              return {
+                x: Math.max(0, Math.floor(r.left - pad)),
+                y: Math.max(0, Math.floor(r.top - pad)),
+                width: Math.ceil(r.width + pad * 2),
+                height: Math.ceil(r.height + pad * 2),
+              };
+            }
+          }
+          return null;
+        })()`
+      );
+      const shot = await this.screenshot({
+        tabId: session.targetId,
+        format: "png",
+        ...(qrBounds ? { clip: { ...qrBounds, scale: 1 } } : {}),
+      });
+      const qrDir = path.join(os.homedir(), ".local-browser-mcp", "qr");
+      const outFile = opts.outPath
+        ? path.resolve(opts.outPath)
+        : path.join(qrDir, `qr_${Date.now()}.png`);
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(outFile, Buffer.from(shot.dataBase64, "base64"));
+      return {
+        status: "qr_ready",
+        stage: "begin",
+        tabId: session.targetId,
+        cleared: false,
+        url: state.url,
+        title: state.title,
+        elapsedMs: Date.now() - start,
+        ttlSec,
+        expiresAt: new Date(Date.now() + ttlSec * 1000).toISOString(),
+        mimeType: shot.mimeType,
+        imageBase64: shot.dataBase64,
+        imagePath: outFile,
+        qrBounds,
+        message:
+          (opts.reason ? `${opts.reason} — ` : "") +
+          `QR/verification screenshot captured (TTL ${ttlSec}s). Scan or complete login, then call wait-for-human --complete to verify.`,
+      };
+    }
+
+    if (opts.stage === "complete") {
+      const waitMs = opts.nonBlocking ? 0 : Math.min(opts.timeoutMs ?? 5000, 30000);
+      do {
+        const state = await checkOnce();
+        if (!state.challenge && state.selectorFound && state.urlMatched) {
+          return {
+            status: "cleared",
+            stage: "complete",
+            tabId: session.targetId,
+            cleared: true,
+            url: state.url,
+            title: state.title,
+            elapsedMs: Date.now() - start,
+          };
+        }
+        if (waitMs <= 0 || Date.now() - start >= waitMs) {
+          return {
+            status: "waiting_for_human",
+            stage: "complete",
+            tabId: session.targetId,
+            cleared: false,
+            url: state.url,
+            title: state.title,
+            elapsedMs: Date.now() - start,
+            message: "Verification/login not yet completed on target tab.",
+          };
+        }
+        await new Promise((r) => setTimeout(r, 800));
+      } while (true);
+    }
+
+    const nonBlocking = Boolean(opts.nonBlocking);
+    const timeoutMs = nonBlocking ? 0 : (opts.timeoutMs ?? 120000);
 
     do {
       const state = await checkOnce();

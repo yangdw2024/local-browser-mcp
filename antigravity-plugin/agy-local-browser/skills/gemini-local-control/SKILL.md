@@ -3,9 +3,9 @@ name: gemini-local-control
 description: 一键将网页版/手机端 Gemini（Developer Mode / Connected Apps）反向接入本机电脑，通过 local-browser-mcp 多路由 OAuth 2.1 总控网关（/agent/mcp 沙盒工作区执行与多 Agent CLI 调度 codex/claude/dsh/agy/gemini/opencode + /browser/mcp 真实浏览器）实现“大脑在云端、手脚在本地”的零本地 LLM 额度控制权反转；同时包含 1 次确定性调用网页版 Gemini（browser_gemini_ask / CLI ask）的零 DOM 污染配方。当用户提到“让网页版 Gemini 操控本地电脑”“手机 Gemini 遥控本地干活”“把本地项目/浏览器接进 Gemini Developer Mode”“搭建 Cloudflare Tunnel / Tailscale Funnel + OAuth 2.1 MCP 网关”“启动 @LocalAgent / @LocalBrowser”“用单次确定性命令调用网页版 Gemini”时使用。
 ---
 
-# Gemini Local Control — 控制权反转与双向协同工作流（v0.9.0）
+# Gemini Local Control — 控制权反转与双向协同工作流（v0.12.0）
 
-本技能封装了 **`local-browser-mcp`（v0.9.0+）** 与 Antigravity 2.0 原生插件 **`agy-local-browser`** 的完整双通道工作流：
+本技能封装了 **`local-browser-mcp`（v0.12.0+）** 与 Antigravity 2.0 原生插件 **`agy-local-browser`** 的完整双通道工作流：
 1. **通道 A（核心：控制权反转）**：让 **Web / 手机 Gemini** 作为唯一推理大脑，通过公网 HTTPS + OAuth 2.1（PKCE `S256` + DCR + 持久化 OAuth 状态）调用你本机的确定性执行器（`/agent/mcp` 读写文件、跑命令、异步调度 `codex` / `claude` / `dsh` / `agy` / `gemini` / `opencode` / `shell`）和真实浏览器（`/browser/mcp`）——**本地大模型 Token 消耗为 0**。
 2. **通道 B（确定性单次配方）**：当本地脚本或流水线确实需要借用网页版 Gemini 独占能力（Notebook / Deep Research / 独立交叉审稿）时，使用 1 次确定性调用 `local-browser-mcp ask "<prompt>"` 或 `browser_gemini_ask`，**0 DOM 快照污染**，不走多步 `snapshot → click → sleep`。
 
@@ -61,3 +61,15 @@ npx -y local-browser-mcp@latest gateway \
 2. 新建 App，填入 `https://<PUBLIC_HOST>/agent/mcp`（和可选的 `https://<PUBLIC_HOST>/browser/mcp`），无需填 Client ID/Secret（内置 RFC 7591 DCR + PKCE `S256`）。
 3. 跳转到本地授权页后输入本地口令并点 **Approve**，保存并确认状态为 **`Connected (Account linked)`**。
 4. 测试完成后，在侧边控制台一键点击「关闭隧道 / 停止网关」，避免公网入口长期闲置。
+
+---
+
+## 4. Agent-First CLI 原语、Site Adapters 与两段式扫码（v0.12.0）
+
+- **纯 CLI 浏览器原语（统一 `{ok, data, error}` JSON 契约，完整保留安全黑名单与写保护）**：
+  - `local-browser-mcp doctor|tabs|open|read|click|type|screenshot|network --json`
+- **本地 Site Adapters（`~/.local-browser-mcp/adapters/`）**：
+  - `local-browser-mcp adapter list|init|check|test --json`
+- **两段式扫码 / 人机验证接管**：
+  - CLI：`local-browser-mcp wait-for-human --begin --ttl-sec 180 --json` 截取干净二维码图并附 TTL，扫码后 `local-browser-mcp wait-for-human --complete --json`。
+  - MCP：`browser_wait_for_human({ stage: "begin" | "complete", qr_selector, ttl_sec })`。
