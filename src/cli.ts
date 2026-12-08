@@ -42,20 +42,82 @@ import { startGuiWizard } from "./gui-wizard.js";
 import { checkAdapter, initAdapter, listAdapters, runAdapter } from "./adapters.js";
 import type { HttpAuthMode, SecurityMode, ServerConfig, WritePolicy } from "./types.js";
 
-function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+const VALUE_FLAGS = new Set([
+  "cdp-url",
+  "channel",
+  "profile-mode",
+  "profile-dir",
+  "download-dir",
+  "mode",
+  "write-policy",
+  "allow-evaluate",
+  "allow",
+  "deny",
+  "port",
+  "host",
+  "browser-path",
+  "user-data-dir",
+  "url",
+  "auth",
+  "public-url",
+  "auth-token",
+  "auth-passcode",
+  "oauth-client-id",
+  "oauth-client-secret",
+  "oauth-clients",
+  "oauth-redirect-prefix",
+  "cf-access-aud",
+  "cf-team-domain",
+  "config",
+  "workspace",
+  "clients",
+  "client",
+  "target",
+  "dir",
+  "app-name",
+  "timeout",
+  "passcode",
+  "selector",
+  "ref",
+  "tab",
+  "text",
+  "max-chars",
+  "out",
+  "limit",
+  "reason",
+  "url-contains",
+  "qr-selector",
+  "ttl-sec",
+  "timeout-ms",
+  "stage",
+  "name",
+  "arg",
+  "security-mode",
+]);
+
+function parseFlags(argv: string[]): {
+  positional: string[];
+  flags: Record<string, string | boolean>;
+  multiFlags: Record<string, string[]>;
+} {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
+  const multiFlags: Record<string, string[]> = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        flags[key] = val;
+        (multiFlags[key] ??= []).push(val);
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith("--")) {
+        if (VALUE_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
           flags[key] = next;
+          (multiFlags[key] ??= []).push(next);
           i++;
         } else {
           flags[key] = true;
@@ -69,7 +131,7 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
       positional.push(arg);
     }
   }
-  return { positional, flags };
+  return { positional, flags, multiFlags };
 }
 
 function printHelp(): void {
@@ -254,7 +316,7 @@ function parseKeyValPairs(rawList: string[]): Record<string, string> {
 }
 
 async function main(): Promise<void> {
-  const { positional, flags } = parseFlags(process.argv.slice(2));
+  const { positional, flags, multiFlags } = parseFlags(process.argv.slice(2));
 
   if (flags.version) {
     console.log(PACKAGE_VERSION);
@@ -699,15 +761,17 @@ async function main(): Promise<void> {
         clearFirst: Boolean(flags.clear),
         confirmWrite: Boolean(flags["confirm-write"]),
       });
-      if (flags.submit) {
+      const submitted = Boolean(flags.submit);
+      if (submitted) {
         await manager.press({
           tabId: res.tabId,
           key: "Enter",
           confirmWrite: Boolean(flags["confirm-write"]),
         });
       }
-      if (flags.json) emitJsonOk(res);
-      else console.log(JSON.stringify(res, null, 2));
+      const out = submitted ? { ...res, submitted: true } : res;
+      if (flags.json) emitJsonOk(out);
+      else console.log(JSON.stringify(out, null, 2));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (flags.json) emitJsonErr("type_failed", msg, "Check selector and write policy.");
@@ -854,7 +918,10 @@ async function main(): Promise<void> {
         if (!target) {
           throw new Error("Usage: local-browser-mcp adapter test <name> [--arg key=val] [--dry-run]");
         }
-        const argPairs = typeof flags.arg === "string" ? [flags.arg] : positional.slice(3).filter((s) => s.includes("="));
+        const argPairs = [
+          ...(multiFlags.arg ?? []),
+          ...positional.slice(3).filter((s) => s.includes("=")),
+        ];
         const args = parseKeyValPairs(argPairs);
         const dryRun = Boolean(flags["dry-run"]);
         const checked = checkAdapter(target, { dir, policy });
@@ -1144,11 +1211,20 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.error(`Unknown command: "${command}". Run \`local-browser-mcp --help\` for usage.`);
+  if (flags.json) {
+    emitJsonErr("unknown_command", `Unknown command: "${command}".`, "Run 'local-browser-mcp --help' for usage.");
+  } else {
+    console.error(`Unknown command: "${command}". Run \`local-browser-mcp --help\` for usage.`);
+  }
   process.exitCode = 1;
 }
 
 main().catch((err) => {
-  console.error(`[local-browser-mcp] Fatal error: ${err instanceof Error ? err.message : String(err)}`);
+  const msg = err instanceof Error ? err.message : String(err);
+  if (process.argv.includes("--json")) {
+    emitJsonErr("fatal_error", msg, "Run 'local-browser-mcp doctor --json' to diagnose environment.");
+  } else {
+    console.error(`[local-browser-mcp] Fatal error: ${msg}`);
+  }
   process.exit(1);
 });

@@ -266,6 +266,42 @@ test("Real CLI subprocess checks (--json envelopes, adapter CRUD, error paths)",
     assert.equal(dryJson.data.dryRun, true);
     assert.match(dryJson.data.resolvedUrl, /api\.crossref\.org\/works\/10\.1038%2Ftest/);
 
+    // Boolean flag BEFORE subcommand & repeated --arg accumulation
+    const docPreFlag = runCli(["--json", "doctor"]);
+    assert.equal(docPreFlag.status, 0, docPreFlag.stderr);
+    const docPreJson = JSON.parse(docPreFlag.stdout) as { ok: boolean; data: { version: string } };
+    assert.equal(docPreJson.ok, true);
+    assert.equal(docPreJson.data.version, PACKAGE_VERSION);
+
+    const multiArg = runCli([
+      "adapter",
+      "test",
+      "--dry-run",
+      "arxiv-abs",
+      "--arg",
+      "id=2301.00001",
+      "--arg",
+      "unused=2",
+      "--json",
+    ]);
+    assert.equal(multiArg.status, 0, multiArg.stderr);
+    const multiArgJson = JSON.parse(multiArg.stdout) as { ok: boolean; data: { resolvedUrl: string } };
+    assert.match(multiArgJson.data.resolvedUrl, /arxiv\.org\/abs\/2301\.00001/);
+
+    // Boolean flag --new-tab before positional URL must not swallow URL
+    const blockedWithFlagFirst = runCli(["open", "--new-tab", "https://www.paypal.com/signin", "--json"]);
+    assert.notEqual(blockedWithFlagFirst.status, 0);
+    const blockedJson = JSON.parse(blockedWithFlagFirst.stdout) as { ok: boolean; error: { code: string } };
+    assert.equal(blockedJson.ok, false);
+    assert.equal(blockedJson.error.code, "open_failed");
+
+    // Unknown command with --json must emit JSON error envelope on stdout
+    const unk = runCli(["nonexistent-subcmd", "--json"]);
+    assert.notEqual(unk.status, 0);
+    const unkJson = JSON.parse(unk.stdout) as { ok: boolean; error: { code: string } };
+    assert.equal(unkJson.ok, false);
+    assert.equal(unkJson.error.code, "unknown_command");
+
     const errOpen = runCli(["open", "--json"]);
     assert.notEqual(errOpen.status, 0);
     const errJson = JSON.parse(errOpen.stdout) as { ok: boolean; error: { code: string } };
