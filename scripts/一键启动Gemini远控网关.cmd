@@ -2,7 +2,7 @@
 chcp 65001 >nul
 title Local Browser MCP — Gemini 远控总控网关
 echo ============================================================
-echo   Local Browser MCP v0.7.0 — Web/Mobile Gemini 远控总控网关
+echo   Local Browser MCP — Web/Mobile Gemini 远控总控网关
 echo   控制权反转：让网页版/手机 Gemini 直接调度你本机干活
 echo ============================================================
 echo.

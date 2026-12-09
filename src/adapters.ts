@@ -412,7 +412,7 @@ export async function runAdapter(opts: {
       const resp = await fetch(resolvedUrl, {
         headers: {
           Accept: "application/json",
-          "User-Agent": "local-browser-mcp/0.12.0",
+          "User-Agent": "local-browser-mcp/0.12.1",
         },
         signal: controller.signal,
       });

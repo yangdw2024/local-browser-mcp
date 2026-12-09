@@ -1,7 +1,7 @@
 {
   "name": "agy-local-browser",
   "displayName": "Local Browser & Gemini Gateway",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Connect Antigravity to your real local Chrome/Edge/Brave browser via CDP (preserving logins, PDF/SI downloads, and human-in-the-loop verification) AND launch a 1-click OAuth 2.1 Reverse-Control Gateway (/agent/mcp + /browser/mcp) so Web/Mobile Gemini can orchestrate local workspaces and Agent CLIs (codex, claude, dsh, agy, gemini, opencode) with 0 local LLM tokens.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

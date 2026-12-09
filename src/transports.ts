@@ -60,17 +60,32 @@ export function isHostAllowedForHttp(
   const normalized = hostHeader.trim().toLowerCase();
   if (!normalized) return false;
   let hostName: string;
+  let portPart = "";
   if (normalized.startsWith("[")) {
     const closeIdx = normalized.indexOf("]");
     if (closeIdx === -1) return false;
     hostName = normalized.slice(1, closeIdx);
+    const rest = normalized.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      portPart = rest.slice(1);
+      if (!portPart) return false;
+    }
   } else {
     if ((normalized.match(/:/g) || []).length > 1) {
       if (normalized !== "::1") return false;
       hostName = "::1";
+    } else if (normalized.includes(":")) {
+      const [h, p] = normalized.split(":");
+      if (!p) return false;
+      hostName = h;
+      portPart = p;
     } else {
-      hostName = normalized.split(":")[0];
+      hostName = normalized;
     }
+  }
+  if (portPart && (!/^\d{1,5}$/.test(portPart) || Number(portPart) < 1 || Number(portPart) > 65535)) {
+    return false;
   }
   if (isLoopbackAddress(hostName) || hostName === config.host.toLowerCase()) {
     return true;
@@ -151,7 +166,14 @@ export async function startHttpServer(config: ServerConfig): Promise<HttpServerH
       res.end(JSON.stringify({ error: "Forbidden Origin header" }));
       return;
     }
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    } catch {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Malformed request URL" }));
+      return;
+    }
 
     // Health check endpoint (no sensitive state leaked)
     if (url.pathname === "/health" && req.method === "GET") {

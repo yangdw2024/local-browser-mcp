@@ -15,6 +15,7 @@ import {
 } from "./auto-installer.js";
 import { normalizeChannel, savePreferences } from "./preferences.js";
 import { PACKAGE_VERSION } from "./mcp-server.js";
+import { HttpPayloadError, isHostAllowedForHttp, isOriginAllowedForHttp } from "./transports.js";
 import type { BrowserChannel } from "./types.js";
 
 export interface GuiWizardOptions {
@@ -55,16 +56,20 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > 64 * 1024) {
-      throw new Error("Request body too large");
+      throw new HttpPayloadError(413, "Request body too large");
     }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  try {
+    return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    throw new HttpPayloadError(400, "Malformed JSON body");
+  }
 }
 
-function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
+function renderWizardHtml(csrfToken: string, cdpUrl: string, cspNonce: string): string {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -189,8 +194,8 @@ function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
     <div class="row">
       <div id="browser-status"><span class="pill warn">正在扫描本机浏览器与账号…</span></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn-secondary" onclick="selectBrowser('auto', '')">设为自动选择</button>
-        <button class="btn-secondary" onclick="refreshStatus()">重新扫描</button>
+        <button class="btn-secondary" id="btn-select-auto">设为自动选择</button>
+        <button class="btn-secondary" id="btn-refresh-status">重新扫描</button>
       </div>
     </div>
     <div id="browser-list" class="grid"></div>
@@ -204,7 +209,7 @@ function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
     <div class="row" style="margin-bottom:6px;">
       <div style="font-size:13px;color:var(--muted);">CDP 地址：<code>${cdpUrl}</code>（已启用自动拉起 <code>--auto-launch</code>）</div>
       <div style="display:flex;gap:8px;">
-        <button class="btn-primary" id="btn-install-all" onclick="installSelected()">一键全部启用已勾选</button>
+        <button class="btn-primary" id="btn-install-all">一键全部启用已勾选</button>
       </div>
     </div>
     <div id="client-list" class="grid"></div>
@@ -221,7 +226,7 @@ function renderWizardHtml(csrfToken: string, cdpUrl: string): string {
   </div>
 </div>
 
-<script>
+<script nonce="${cspNonce}">
 const CSRF = ${JSON.stringify(csrfToken)};
 let latestClients = [];
 
@@ -423,6 +428,9 @@ function formatResults(results) {
   showLog('action-log', lines.join('\\n') + '\\n\\n提示：请重启已配置的 AI 客户端以加载新的 MCP 工具。');
 }
 
+document.getElementById('btn-select-auto')?.addEventListener('click', () => selectBrowser('auto', ''));
+document.getElementById('btn-refresh-status')?.addEventListener('click', () => refreshStatus());
+document.getElementById('btn-install-all')?.addEventListener('click', () => installSelected());
 refreshStatus();
 </script>
 </body>
@@ -432,16 +440,27 @@ refreshStatus();
 export async function startGuiWizard(opts: GuiWizardOptions = {}): Promise<GuiWizardHandle> {
   const cdpUrl = opts.cdpUrl || process.env.LOCAL_BROWSER_CDP_URL || "http://127.0.0.1:9222";
   const csrfToken = randomBytes(24).toString("hex");
-  const html = renderWizardHtml(csrfToken, cdpUrl);
+  const cspNonce = randomBytes(16).toString("base64");
+  const html = renderWizardHtml(csrfToken, cdpUrl, cspNonce);
+  const hostCfg = { host: "127.0.0.1" };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
-
-    // Reject non-localhost Host headers (DNS rebinding guard)
-    const hostHeader = (req.headers.host ?? "").split(":")[0].toLowerCase();
-    if (hostHeader && hostHeader !== "127.0.0.1" && hostHeader !== "localhost") {
-      res.writeHead(403, { "content-type": "application/json" });
+    if (req.headers.host !== undefined && !isHostAllowedForHttp(req.headers.host, hostCfg)) {
+      res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "Forbidden host" }));
+      return;
+    }
+    if (!isOriginAllowedForHttp(req, {})) {
+      res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Forbidden origin" }));
+      return;
+    }
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "Malformed request URL" }));
       return;
     }
 
@@ -449,6 +468,9 @@ export async function startGuiWizard(opts: GuiWizardOptions = {}): Promise<GuiWi
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-security-policy": `default-src 'self'; script-src 'nonce-${cspNonce}'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`,
       });
       res.end(html);
       return;
@@ -531,7 +553,8 @@ export async function startGuiWizard(opts: GuiWizardOptions = {}): Promise<GuiWi
           return;
         }
       } catch (err) {
-        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        const status = err instanceof HttpPayloadError ? err.status : 500;
+        res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
         return;
       }

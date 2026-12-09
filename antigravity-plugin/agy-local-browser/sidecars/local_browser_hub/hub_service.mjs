@@ -455,7 +455,7 @@ export function createHubService({
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.12.0',
+        version: '0.12.1',
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),

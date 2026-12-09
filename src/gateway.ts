@@ -275,7 +275,14 @@ export async function startMcpGateway(
         res.end(JSON.stringify({ error: "Forbidden Origin header" }));
         return;
       }
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+      } catch {
+        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: "Malformed request URL" }));
+        return;
+      }
 
       if (url.pathname === "/health" && req.method === "GET") {
         res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
