@@ -6,6 +6,7 @@
 [![npm version](https://img.shields.io/npm/v/local-browser-mcp.svg)](https://www.npmjs.com/package/local-browser-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24932732.svg)](https://doi.org/10.5281/zenodo.24932732)
+[![Release](https://img.shields.io/github/v/release/yangdw2024/local-browser-mcp?style=flat-square&color=2563eb&label=Release)](https://github.com/yangdw2024/local-browser-mcp/releases) [![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/local-browser-mcp/) [![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/local-browser-mcp/) [![MCP](https://img.shields.io/badge/MCP-Compatible-10b981?style=flat-square)](glama.json)
 
 **Least-privilege MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI agents (**DeepSeek Harness, OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor**) to a local Chrome, Edge, or Brave browser over CDP — designed for **local assistance on sessions you have already legitimately logged into and authorized** (such as university library portals, WebVPN, and academic publishers).
 
@@ -186,3 +187,10 @@ npx local-browser-mcp security --mode research-strict --allow "*.wiley.com,*.acs
 ## License
 
 MIT © [yangdw2024](https://github.com/yangdw2024)
+
+---
+
+## Governance & Resources
+
+- **Interactive Website**: [https://yangdw2024.github.io/local-browser-mcp/](https://yangdw2024.github.io/local-browser-mcp/)
+- **Trust & Policies**: [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Changelog](CHANGELOG.md)
