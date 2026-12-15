@@ -99,6 +99,8 @@ export async function startServer({
   registerPostOnly('/api/gateway/stop', data => activeService.stopGateway(data));
   registerPostOnly('/api/gateway/route/toggle', data => activeService.toggleRoute(data));
   registerPostOnly('/api/gateway/upstream/restart', data => activeService.restartUpstream(data));
+  registerPostOnly('/api/gateway/upstream/upsert', data => activeService.upsertUpstream(data));
+  registerPostOnly('/api/gateway/upstream/remove', data => activeService.removeUpstream(data));
   registerPostOnly('/api/gateway/sessions', data => activeService.listSessions(data));
   registerPostOnly('/api/gateway/revoke', data => activeService.revokeSessions(data));
   registerPostOnly('/api/gateway/rotate-passcode', data => activeService.rotatePasscode(data));

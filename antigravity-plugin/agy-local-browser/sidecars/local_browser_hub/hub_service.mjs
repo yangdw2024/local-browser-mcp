@@ -11,7 +11,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '../..');
 const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
-export const SIDECAR_VERSION = '0.15.0';
+export const SIDECAR_VERSION = '1.0.0';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
 export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
@@ -428,6 +428,22 @@ export async function verifyPublicGateway(publicUrl, fetchImpl = fetchWithTimeou
     mcpError = err?.message || 'mcp_probe_failed';
   }
 
+  let adminIsolatedOk = true;
+  let adminStatus = 0;
+  const probeStartMs = Date.now();
+  try {
+    const resp = await fetchImpl(`${base}/_admin/status`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }, 5000);
+    adminStatus = resp.status;
+    adminIsolatedOk = resp.status === 404 || resp.status === 403 || resp.status === 401;
+  } catch {
+    adminIsolatedOk = true;
+  }
+  const latencyMs = Date.now() - probeStartMs;
+
   return {
     ok: true,
     publicUrl: base,
@@ -442,7 +458,10 @@ export async function verifyPublicGateway(publicUrl, fetchImpl = fetchWithTimeou
     mcpStatus,
     wwwAuth,
     mcpError,
-    readyForGemini: metadataOk && authChallengeOk,
+    adminIsolatedOk,
+    adminStatus,
+    latencyMs,
+    readyForGemini: metadataOk && authChallengeOk && adminIsolatedOk,
   };
 }
 
@@ -1003,6 +1022,32 @@ export function createHubService({
       const res = await callGatewayAdmin(port, '/_admin/upstream/restart', { route: data.route }, 15000);
       if (!res || res.ok === false) {
         throw new Error(res?.error || 'Failed to restart upstream');
+      }
+      return res;
+    },
+
+    async upsertUpstream(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/upstreams/upsert', {
+        route: data.route,
+        name: data.name,
+        command: data.command,
+        args: data.args,
+        cwd: data.cwd,
+        defaultEnabled: data.defaultEnabled !== false,
+        leaseMinutes: data.leaseMinutes,
+      }, 10000);
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to mount upstream MCP');
+      }
+      return res;
+    },
+
+    async removeUpstream(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/upstreams/remove', { route: data.route }, 10000);
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to remove upstream MCP');
       }
       return res;
     },

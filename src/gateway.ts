@@ -489,6 +489,23 @@ export async function startMcpGateway(
     }
   };
 
+  const persistUpstreamsToGatewayConfig = () => {
+    if (!gatewayConfig.configPath) return;
+    persistGatewaySettingsToConfig({
+      upstreams: [...upstreams.values()].map((u) => ({
+        route: u.config.route,
+        name: u.config.name,
+        command: u.config.command,
+        args: u.config.args ?? [],
+        ...(u.config.cwd ? { cwd: u.config.cwd } : {}),
+        ...(u.config.env && Object.keys(u.config.env).length > 0 ? { env: u.config.env } : {}),
+        enabled: true,
+        ...(u.config.defaultEnabled === false ? { defaultEnabled: false } : {}),
+        ...(u.config.leaseMinutes ? { leaseMinutes: u.config.leaseMinutes } : {}),
+      })),
+    });
+  };
+
   const persistWorkspacesToGatewayConfig = () => {
     if (!agentBridge || !gatewayConfig.configPath) return;
     persistGatewaySettingsToConfig({
@@ -840,6 +857,132 @@ export async function startMcpGateway(
       }
       recordAdmin(`route=${route} enabled=${enabled} lease=${st.leaseExpiresAt ?? "none"}`);
       sendJson(res, 200, { ok: true, route: { ...st } });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/upstreams/list") {
+      sendJson(res, 200, {
+        ok: true,
+        upstreams: [...upstreams.values()].map((u) => {
+          const rPath = `/${u.config.route}/mcp`;
+          const st = routeStates.get(rPath);
+          return {
+            route: u.config.route,
+            path: rPath,
+            name: u.config.name || `Upstream MCP (${u.config.route})`,
+            command: u.config.command,
+            args: u.config.args ?? [],
+            cwd: u.config.cwd ?? null,
+            enabled: st ? isRouteActive(rPath) : false,
+            status: u.status,
+            restarts: u.restarts,
+            lastError: u.lastError,
+          };
+        }),
+      });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/upstreams/upsert") {
+      const slug = String(body.route ?? "").trim().toLowerCase();
+      const command = String(body.command ?? "").trim();
+      if (!ROUTE_SLUG_RE.test(slug)) {
+        sendJson(res, 400, { ok: false, error: `Invalid route slug "${slug}". Must match ${ROUTE_SLUG_RE}.` });
+        return;
+      }
+      if (slug === "browser" || slug === "agent" || slug === "mcp") {
+        sendJson(res, 400, { ok: false, error: `Route "${slug}" is reserved for built-in routes.` });
+        return;
+      }
+      if (!command) {
+        sendJson(res, 400, { ok: false, error: "Upstream command is required." });
+        return;
+      }
+      const args = Array.isArray(body.args)
+        ? body.args.map((a) => String(a))
+        : typeof body.args === "string" && body.args.trim()
+          ? body.args.trim().split(/\s+/)
+          : [];
+      const envObj: Record<string, string> = {};
+      if (body.env && typeof body.env === "object" && !Array.isArray(body.env)) {
+        for (const [k, v] of Object.entries(body.env as Record<string, unknown>)) {
+          if (typeof v === "string") envObj[k] = v;
+        }
+      }
+      const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : `Upstream MCP (${slug})`;
+      const cwd = typeof body.cwd === "string" && body.cwd.trim() ? body.cwd.trim() : undefined;
+      const defaultEnabled = body.defaultEnabled !== false;
+      const leaseMinutes =
+        typeof body.leaseMinutes === "number" && body.leaseMinutes > 0
+          ? Math.min(Math.max(1, body.leaseMinutes), 720)
+          : undefined;
+
+      const existing = upstreams.get(slug);
+      if (existing) {
+        await existing.dispose(true);
+      }
+
+      const cfg: GatewayUpstreamConfig = {
+        route: slug,
+        name,
+        command,
+        args,
+        ...(cwd ? { cwd } : {}),
+        ...(Object.keys(envObj).length > 0 ? { env: envObj } : {}),
+        enabled: true,
+        defaultEnabled,
+        ...(leaseMinutes ? { leaseMinutes } : {}),
+      };
+      const proxy = new StdioUpstreamProxy(cfg);
+      upstreams.set(slug, proxy);
+      const routePath = `/${slug}/mcp`;
+      if (!exposedRoutes.includes(routePath)) {
+        exposedRoutes.push(routePath);
+      }
+      routeStates.set(routePath, {
+        route: routePath,
+        kind: "upstream",
+        label: name,
+        enabled: defaultEnabled,
+        leaseExpiresAt: defaultEnabled && leaseMinutes ? Date.now() + leaseMinutes * 60 * 1000 : null,
+        requestCount: 0,
+        errorCount: 0,
+        lastCallAt: null,
+        lastLatencyMs: null,
+        upstreamStatus: defaultEnabled ? "idle" : "disabled",
+        upstreamRestarts: 0,
+        upstreamLastError: null,
+      });
+      persistUpstreamsToGatewayConfig();
+      if (defaultEnabled) {
+        void proxy.ensureConnected().catch(() => {});
+      }
+      recordAdmin(`upserted upstream /${slug}/mcp (${command})`);
+      sendJson(res, 200, {
+        ok: true,
+        route: routePath,
+        routes: snapshotRouteStates(),
+      });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/upstreams/remove") {
+      const raw = String(body.route ?? "").trim().toLowerCase();
+      const slug = raw.startsWith("/") && raw.endsWith("/mcp") ? raw.slice(1, -4) : raw;
+      const proxy = upstreams.get(slug);
+      if (!proxy) {
+        sendJson(res, 404, { ok: false, error: `Unknown upstream "${raw}"` });
+        return;
+      }
+      await proxy.dispose(true);
+      upstreams.delete(slug);
+      const routePath = `/${slug}/mcp`;
+      routeStates.delete(routePath);
+      const idx = exposedRoutes.indexOf(routePath);
+      if (idx >= 0) exposedRoutes.splice(idx, 1);
+      persistUpstreamsToGatewayConfig();
+      recordAdmin(`removed upstream ${routePath}`);
+      sendJson(res, 200, { ok: true, removed: routePath, routes: snapshotRouteStates() });
       return;
     }
 

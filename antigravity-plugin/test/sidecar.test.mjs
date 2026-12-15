@@ -144,6 +144,9 @@ test('CDP probe, public OAuth self-check, and CLI tool matrix work cleanly', asy
         }),
       };
     }
+    if (url.endsWith('/_admin/status')) {
+      return { ok: false, status: 404, headers: { get: () => '' } };
+    }
     return {
       ok: false,
       status: 401,
@@ -295,4 +298,5 @@ test('startServer enforces POST-only 405 and token auth with mock or real sideca
   assert.match(html, /id="trustModeBtn"/);
   assert.match(html, /id="notifierDrawer"/);
   assert.match(html, /id="adaptersList"/);
+  assert.match(html, /id="mountMcpDrawer"/);
 });

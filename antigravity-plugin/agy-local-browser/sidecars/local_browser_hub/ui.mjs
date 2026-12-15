@@ -539,6 +539,31 @@ export function createSidecarHtml() {
 
       <div id="routeMatrix"></div>
 
+      <details id="mountMcpDrawer" style="margin-top:8px; border:1px dashed var(--lbm-border); border-radius:6px; padding:7px 8px;">
+        <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--lbm-accent);">+ 挂载任意第三方本地 stdio MCP 为公网 OAuth 路由 (热加载免重启)</summary>
+        <div class="grid" style="margin-top:8px;">
+          <div class="field">
+            <label>路由短名 (暴露为 /&lt;slug&gt;/mcp)</label>
+            <input id="upRouteSlug" placeholder="如 github / sqlite / custom">
+          </div>
+          <div class="field">
+            <label>显示名称</label>
+            <input id="upName" placeholder="如 GitHub MCP Server">
+          </div>
+          <div class="field">
+            <label>启动命令 (command)</label>
+            <input id="upCmd" placeholder="npx / python / uvx / node">
+          </div>
+          <div class="field">
+            <label>命令参数 (空格分隔)</label>
+            <input id="upArgs" placeholder="-y @modelcontextprotocol/server-github">
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button id="mountUpstreamBtn" class="primary sm" type="button">热挂载并写入 gateway.json</button>
+        </div>
+      </details>
+
       <div class="grid" style="margin-top:6px;">
         <div class="field full">
           <label data-i18n="appNameLabel">Gemini 自定义 App 名称 (防重名冲突，留空自动处理)</label>
@@ -1401,6 +1426,25 @@ export function createSidecarHtml() {
           });
           right.appendChild(rsBtn);
         }
+        if (r.kind === 'upstream') {
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'danger sm';
+          rmBtn.textContent = lang === 'zh' ? '卸载' : 'Remove';
+          rmBtn.addEventListener('click', async () => {
+            rmBtn.disabled = true;
+            try {
+              await api('/api/gateway/upstream/remove', { port: st.port, route: r.route });
+              showToast(r.route + ' 已热卸载', 'warn');
+              await refreshGatewayOnly();
+            } catch (err) {
+              showToast(err.message, 'err');
+            } finally {
+              rmBtn.disabled = false;
+            }
+          });
+          right.appendChild(rmBtn);
+        }
       }
 
       const cpBtn = document.createElement('button');
@@ -1807,8 +1851,8 @@ export function createSidecarHtml() {
     try {
       const res = await api('/api/tunnel/verify', { port: Number.parseInt($('gwPort').value || '8768', 10) });
       $('verifyResult').textContent = res.readyForGemini
-        ? ('[PASS] OAuth S256+DCR HTTP ' + res.metadataStatus + ' · /agent/mcp 401 Bearer OK — Ready for Gemini Developer Mode!')
-        : ('[CHECK] metadata=' + res.metadataStatus + ' (' + (res.metadataError || 'ok') + '), mcp=' + res.mcpStatus + ' (' + (res.mcpError || 'ok') + ')');
+        ? ('[PASS] OAuth S256+DCR HTTP ' + res.metadataStatus + ' · /agent/mcp 401 Bearer OK · /_admin 隔离(' + res.adminStatus + ') · ' + (res.latencyMs || 0) + 'ms — Ready!')
+        : ('[CHECK] metadata=' + res.metadataStatus + ', mcp=' + res.mcpStatus + ', adminIsolated=' + res.adminIsolatedOk);
       showToast(res.readyForGemini ? 'Public OAuth 2.1 verification passed!' : 'Public verification incomplete — wait 3-5s for TLS', res.readyForGemini ? 'ok' : 'warn');
     } catch (err) {
       showToast(err.message, 'err');
@@ -2119,6 +2163,30 @@ export function createSidecarHtml() {
       wrap.textContent = err.message;
     }
   }
+
+  $('mountUpstreamBtn').addEventListener('click', async () => {
+    const btn = $('mountUpstreamBtn');
+    btn.disabled = true;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      const route = $('upRouteSlug').value.trim();
+      const name = $('upName').value.trim();
+      const command = $('upCmd').value.trim();
+      const args = $('upArgs').value.trim();
+      const res = await api('/api/gateway/upstream/upsert', { port, route, name, command, args });
+      $('upRouteSlug').value = '';
+      $('upName').value = '';
+      $('upCmd').value = '';
+      $('upArgs').value = '';
+      $('mountMcpDrawer').open = false;
+      showToast((lang === 'zh' ? '已热挂载公网 MCP 路由: ' : 'Hot-mounted upstream: ') + res.route, 'ok');
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('refreshAdaptersBtn').addEventListener('click', () => { void refreshAdapters(); });
 
