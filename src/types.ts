@@ -201,6 +201,19 @@ export interface GatewayUpstreamConfig {
   requestTimeoutMs?: number;
 }
 
+export type WorkspacePolicy = "read-only" | "code-edit" | "full-cli";
+
+export interface WorkspaceEntry {
+  /** Short slug identifier (e.g. "calchem", "dsh-project", "calc-data") */
+  id: string;
+  /** Human-readable display label */
+  label?: string;
+  /** Absolute local directory path */
+  path: string;
+  /** Permission tier enforced on /agent/mcp operations in this workspace */
+  policy: WorkspacePolicy;
+}
+
 export interface GatewayConfig {
   port: number;
   host: string;
@@ -210,8 +223,18 @@ export interface GatewayConfig {
   mountBrowser?: boolean;
   /** Opt-in: mount built-in sandboxed Local Workspace Executor & Async Agent Bridge at /agent/mcp */
   mountAgent?: boolean;
-  /** Workspace root directory confined for /agent/mcp (default: process.cwd()) */
+  /** Legacy single workspace root directory confined for /agent/mcp (auto-migrated to workspaces[] if workspaces is omitted) */
   agentWorkspace?: string;
+  /** Named multi-workspace registry with per-workspace permission policies */
+  workspaces?: WorkspaceEntry[];
+  /** Active default workspace id from workspaces[] */
+  activeWorkspaceId?: string;
+  /** Max concurrent heavy background agent tasks (default: 2; extra tasks queue automatically) */
+  maxConcurrentHeavy?: number;
+  /** Optional path to persist task queue history (default: ~/.local-browser-mcp/tasks.json; set "memory" to disable) */
+  tasksStorePath?: string;
+  /** Optional path to gateway.json so hot workspace edits persist back to disk */
+  configPath?: string;
   /** Expose legacy /mcp root alias in /health routes list (default: false; /mcp still routes when mountBrowser is true) */
   legacyRootAlias?: boolean;
   /** Enable loopback-only /_admin/* control API and gateway.pid file (default: true) */

@@ -7,10 +7,12 @@ import {
   cleanGeminiChrome,
   buildAgentCommandSpec,
   escapeWindowsCmdArg,
+  installAutostart,
   isSensitiveFilename,
   LocalAgentBridgeManager,
   resolveConfinedPath,
   startMcpGateway,
+  uninstallAutostart,
 } from "../index.js";
 
 function extractSseJson(bodyText: string): Record<string, unknown> {
@@ -252,5 +254,89 @@ test("LocalAgentBridgeManager v0.13.0: local_edit_file, local_search_text, local
     assert.throws(() => bridge.gitInspect({ action: "push" as never }), /Unsupported git inspect action/i);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("LocalAgentBridgeManager v0.14.0: multi-workspace policies, heavy concurrency queue, tasks.json persistence & autostart dry-run", async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-phase2-"));
+  const dirFull = path.join(baseDir, "full");
+  const dirEdit = path.join(baseDir, "edit");
+  const dirRo = path.join(baseDir, "ro");
+  const tasksPath = path.join(baseDir, "tasks.json");
+  fs.mkdirSync(dirFull, { recursive: true });
+  fs.mkdirSync(dirEdit, { recursive: true });
+  fs.mkdirSync(dirRo, { recursive: true });
+  fs.writeFileSync(path.join(dirRo, "notes.txt"), "hello-ro\n", "utf8");
+  fs.writeFileSync(path.join(dirEdit, "code.ts"), "const x = 1;\n", "utf8");
+
+  try {
+    const bridge = new LocalAgentBridgeManager({
+      workspaceRoot: dirFull,
+      workspaces: [
+        { id: "full", path: dirFull, policy: "full-cli" },
+        { id: "edit", path: dirEdit, policy: "code-edit" },
+        { id: "ro", path: dirRo, policy: "read-only" },
+      ],
+      activeWorkspaceId: "full",
+      maxConcurrentHeavy: 1,
+      tasksStorePath: tasksPath,
+    });
+
+    // 1. Cross-workspace read & policy enforcement without switching active workspace
+    const roRead = bridge.readFile({ workspace: "ro", filePath: "notes.txt" });
+    assert.equal(roRead.workspaceId, "ro");
+    assert.match(roRead.content, /hello-ro/);
+    assert.throws(() => bridge.writeFile({ workspace: "ro", filePath: "x.txt", content: "no" }), /denied/i);
+    assert.throws(() => bridge.editFile({ workspace: "ro", filePath: "notes.txt", oldText: "hello", newText: "hi" }), /denied/i);
+
+    // code-edit allows edit/write but denies runCommand & dispatchTask
+    const editRes = bridge.editFile({ workspace: "edit", filePath: "code.ts", oldText: "x = 1", newText: "x = 2" });
+    assert.equal(editRes.workspaceId, "edit");
+    await assert.rejects(() => bridge.runCommand({ workspace: "edit", command: "echo hi" }), /denied/i);
+    assert.throws(() => bridge.dispatchTask({ workspace: "edit", agent: "shell", prompt: "echo hi" }), /denied/i);
+
+    // 2. Heavy concurrency cap (maxConcurrentHeavy = 1): second task queues, then auto-runs & persists
+    const t1 = bridge.dispatchTask({
+      agent: "shell",
+      prompt: 'node -e "setTimeout(() => console.log(\'done-1\'), 250)"',
+    });
+    const t2 = bridge.dispatchTask({
+      agent: "shell",
+      prompt: 'node -e "console.log(\'done-2\')"',
+    });
+    assert.equal(t1.status, "running");
+    assert.equal(t2.status, "queued");
+    assert.equal(t2.queuePosition, 1);
+
+    // Wait for both to finish
+    for (let i = 0; i < 40; i++) {
+      const s1 = bridge.getTaskStatus(t1.taskId);
+      const s2 = bridge.getTaskStatus(t2.taskId);
+      if (s1.status === "completed" && s2.status === "completed") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(bridge.getTaskStatus(t1.taskId).status, "completed");
+    assert.equal(bridge.getTaskStatus(t2.taskId).status, "completed");
+    assert.ok(fs.existsSync(tasksPath));
+
+    // 3. Reloading a fresh manager restores persisted task history
+    const reloaded = new LocalAgentBridgeManager({
+      workspaceRoot: dirFull,
+      tasksStorePath: tasksPath,
+    });
+    const restoredList = reloaded.listTasks();
+    assert.ok(restoredList.some((t) => t.taskId === t1.taskId && t.status === "completed"));
+    assert.ok(restoredList.some((t) => t.taskId === t2.taskId && t.status === "completed"));
+
+    // 4. Autostart dry-run across platforms
+    const winRes = installAutostart({ platform: "win32", home: baseDir, dryRun: true });
+    assert.equal(winRes.ok, true);
+    assert.equal(winRes.method, "windows-schtasks");
+    const macRes = installAutostart({ platform: "darwin", home: baseDir, dryRun: true });
+    assert.equal(macRes.method, "macos-launchd");
+    const linRes = uninstallAutostart({ platform: "linux", home: baseDir, dryRun: true });
+    assert.equal(linRes.installed, false);
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true });
   }
 });

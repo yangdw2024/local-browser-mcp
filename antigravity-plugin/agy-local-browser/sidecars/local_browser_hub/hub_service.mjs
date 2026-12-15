@@ -11,7 +11,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '../..');
 const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
-export const SIDECAR_VERSION = '0.13.0';
+export const SIDECAR_VERSION = '0.14.0';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
 export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
@@ -717,6 +717,10 @@ export function createHubService({
         sessionsCount: adminStatus?.sessionsCount ?? null,
         totalClients: adminStatus?.totalClients ?? null,
         activeTasks: adminStatus?.activeTasks ?? 0,
+        queuedTasks: adminStatus?.queuedTasks ?? 0,
+        maxConcurrentHeavy: adminStatus?.maxConcurrentHeavy ?? 2,
+        activeWorkspaceId: adminStatus?.activeWorkspaceId ?? null,
+        workspaces: Array.isArray(adminStatus?.workspaces) ? adminStatus.workspaces : [],
         routes: adminStatus?.routes ?? null,
         health: liveHealth,
         workspace: adminStatus?.workspace || gwMeta.workspace || '',
@@ -1068,6 +1072,68 @@ export function createHubService({
         return { ok: true, available: false, events: [] };
       }
       return { ok: true, available: true, events: res.events || [] };
+    },
+
+    async switchWorkspace(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const id = String(data.id || '').trim();
+      if (!id) throw new Error('Workspace id is required');
+      const res = await callGatewayAdmin(port, '/_admin/workspaces/switch', { id });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to switch workspace');
+      }
+      if (res.activeWorkspace?.path) gwMeta.workspace = res.activeWorkspace.path;
+      return res;
+    },
+
+    async upsertWorkspace(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const id = String(data.id || '').trim();
+      const wsPath = validateWorkspaceDir(data.path);
+      const policy = ['read-only', 'code-edit', 'full-cli'].includes(data.policy) ? data.policy : 'full-cli';
+      const res = await callGatewayAdmin(port, '/_admin/workspaces/upsert', {
+        id,
+        label: String(data.label || '').trim() || undefined,
+        path: wsPath,
+        policy,
+        activate: data.activate !== false,
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to save workspace');
+      }
+      return res;
+    },
+
+    async removeWorkspace(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const id = String(data.id || '').trim();
+      if (!id) throw new Error('Workspace id is required');
+      const res = await callGatewayAdmin(port, '/_admin/workspaces/remove', { id });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to remove workspace');
+      }
+      return res;
+    },
+
+    async autostart(data = {}) {
+      const action = String(data.action || 'status').toLowerCase();
+      if (!['status', 'install', 'uninstall'].includes(action)) {
+        throw new Error(`Unsupported autostart action: ${action}`);
+      }
+      const res = await runCli(['gateway', 'autostart', action, '--json'], 12000);
+      const raw = (res.stdout || res.stderr || '').trim();
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed.ok === false) {
+          throw new Error(parsed.error?.message || 'Autostart command failed');
+        }
+        return { ok: true, ...(parsed.data || parsed) };
+      } catch (err) {
+        if (err instanceof Error && err.message !== 'Autostart command failed' && !raw.startsWith('{')) {
+          throw new Error(raw || err.message);
+        }
+        throw err;
+      }
     },
 
     detectTools() {

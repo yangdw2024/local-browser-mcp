@@ -5,6 +5,15 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { PACKAGE_VERSION } from "./mcp-server.js";
+import { TaskStore, type PersistedTaskRecord, type TaskStatus } from "./task-governor.js";
+import type { WorkspaceEntry, WorkspacePolicy } from "./types.js";
+
+const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const POLICY_RANK: Record<WorkspacePolicy, number> = {
+  "read-only": 0,
+  "code-edit": 1,
+  "full-cli": 2,
+};
 
 export type LocalAgentKind = "codex" | "claude" | "dsh" | "agy" | "gemini" | "opencode" | "shell";
 
@@ -17,6 +26,14 @@ export interface DetectedCliTool {
 export interface AgentBridgeConfig {
   /** Allowed workspace root directory; all file & command ops are confined inside this directory */
   workspaceRoot: string;
+  /** Optional named multi-workspace registry */
+  workspaces?: WorkspaceEntry[];
+  /** Optional active workspace id from workspaces[] */
+  activeWorkspaceId?: string;
+  /** Max concurrent heavy background agent tasks (default: 2) */
+  maxConcurrentHeavy?: number;
+  /** Optional path to persist task queue history ("memory" disables disk persistence) */
+  tasksStorePath?: string | null;
   /** Default command timeout for synchronous local_run_command (default: 30000ms) */
   commandTimeoutMs?: number;
   /** Max wall-clock runtime for background agent_dispatch_task (default: 600000ms) */
@@ -29,26 +46,33 @@ export interface AgentTaskSummary {
   taskId: string;
   agent: LocalAgentKind;
   prompt: string;
+  workspaceId: string;
   workdir: string;
-  status: "running" | "completed" | "failed" | "stopped" | "timed_out";
+  status: TaskStatus;
+  queuePosition?: number;
   startedAt: string;
   finishedAt?: string;
   elapsedMs: number;
   exitCode: number | null;
   logChars: number;
   tailOutput: string;
+  gitDiffStat?: string | null;
 }
 
 interface InternalTaskRecord {
   taskId: string;
   agent: LocalAgentKind;
   prompt: string;
+  workspaceId: string;
+  cwdAbs: string;
   workdir: string;
-  status: AgentTaskSummary["status"];
+  timeoutMs: number;
+  status: TaskStatus;
   startedAtMs: number;
   finishedAtMs?: number;
   exitCode: number | null;
   logs: string;
+  gitDiffStat?: string | null;
   child?: ChildProcess;
   timer?: NodeJS.Timeout;
 }
@@ -375,40 +399,193 @@ function appendBoundedLog(current: string, chunk: string): string {
 }
 
 export class LocalAgentBridgeManager {
-  public readonly workspaceRoot: string;
+  private readonly workspaces = new Map<string, WorkspaceEntry>();
+  private _activeWorkspaceId: string;
   private readonly commandTimeoutMs: number;
   private readonly maxTaskRuntimeMs: number;
   private readonly allowSensitiveFiles: boolean;
+  public readonly maxConcurrentHeavy: number;
+  private readonly taskStore: TaskStore;
   private readonly tasks = new Map<string, InternalTaskRecord>();
+  private readonly taskQueue: string[] = [];
+
+  get workspaceRoot(): string {
+    return this.getActiveWorkspace().path;
+  }
+
+  get activeWorkspaceId(): string {
+    return this._activeWorkspaceId;
+  }
 
   constructor(config: AgentBridgeConfig) {
-    const resolved = path.resolve(config.workspaceRoot);
-    this.workspaceRoot = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
     this.commandTimeoutMs = config.commandTimeoutMs ?? 30000;
     this.maxTaskRuntimeMs = config.maxTaskRuntimeMs ?? 600000;
     this.allowSensitiveFiles = Boolean(config.allowSensitiveFiles ?? false);
+    this.maxConcurrentHeavy = Math.min(Math.max(1, config.maxConcurrentHeavy ?? 2), 8);
+    this.taskStore = new TaskStore(config.tasksStorePath === undefined ? null : config.tasksStorePath);
+
+    const normalizedList: WorkspaceEntry[] = [];
+    if (Array.isArray(config.workspaces) && config.workspaces.length > 0) {
+      for (const ws of config.workspaces) {
+        const id = ws.id.trim().toLowerCase();
+        if (!WORKSPACE_ID_RE.test(id)) {
+          throw new Error(`Invalid workspace id "${ws.id}". Must match ${WORKSPACE_ID_RE}.`);
+        }
+        const resolved = path.resolve(ws.path);
+        const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+        normalizedList.push({
+          id,
+          label: ws.label?.trim() || path.basename(real) || id,
+          path: real,
+          policy: ws.policy ?? "full-cli",
+        });
+      }
+    } else {
+      const resolved = path.resolve(config.workspaceRoot);
+      const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+      normalizedList.push({
+        id: "default",
+        label: path.basename(real) || "default",
+        path: real,
+        policy: "full-cli",
+      });
+    }
+
+    for (const ws of normalizedList) {
+      this.workspaces.set(ws.id, ws);
+    }
+
+    const reqActive = config.activeWorkspaceId?.trim().toLowerCase();
+    this._activeWorkspaceId =
+      reqActive && this.workspaces.has(reqActive) ? reqActive : normalizedList[0].id;
+
+    // Restore persisted task history across gateway restarts
+    for (const persisted of this.taskStore.load()) {
+      this.tasks.set(persisted.taskId, {
+        taskId: persisted.taskId,
+        agent: (persisted.agent as LocalAgentKind) || "shell",
+        prompt: persisted.prompt,
+        workspaceId: persisted.workspaceId || this._activeWorkspaceId,
+        cwdAbs: this.workspaceRoot,
+        workdir: persisted.workdir,
+        timeoutMs: this.maxTaskRuntimeMs,
+        status: persisted.status,
+        startedAtMs: persisted.startedAtMs,
+        finishedAtMs: persisted.finishedAtMs,
+        exitCode: persisted.exitCode,
+        logs: persisted.logTail || "",
+        gitDiffStat: persisted.gitDiffStat,
+      });
+    }
   }
 
-  getWorkspaceInfo(): {
+  listWorkspaces(): Array<WorkspaceEntry & { active: boolean }> {
+    return [...this.workspaces.values()].map((w) => ({
+      ...w,
+      active: w.id === this._activeWorkspaceId,
+    }));
+  }
+
+  getActiveWorkspace(): WorkspaceEntry {
+    const ws = this.workspaces.get(this._activeWorkspaceId) ?? [...this.workspaces.values()][0];
+    if (!ws) throw new Error("No workspace configured.");
+    return ws;
+  }
+
+  setActiveWorkspace(id: string): WorkspaceEntry {
+    const key = id.trim().toLowerCase();
+    const ws = this.workspaces.get(key);
+    if (!ws) {
+      throw new Error(`Unknown workspace "${id}". Available: ${[...this.workspaces.keys()].join(", ")}`);
+    }
+    this._activeWorkspaceId = key;
+    return { ...ws };
+  }
+
+  upsertWorkspace(entry: WorkspaceEntry): WorkspaceEntry {
+    const id = entry.id.trim().toLowerCase();
+    if (!WORKSPACE_ID_RE.test(id)) {
+      throw new Error(`Invalid workspace id "${entry.id}". Must match ${WORKSPACE_ID_RE}.`);
+    }
+    const resolved = path.resolve(entry.path);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+      throw new Error(`Workspace directory does not exist: ${resolved}`);
+    }
+    const real = fs.realpathSync(resolved);
+    const policy: WorkspacePolicy =
+      entry.policy === "read-only" || entry.policy === "code-edit" || entry.policy === "full-cli"
+        ? entry.policy
+        : "full-cli";
+    const normalized: WorkspaceEntry = {
+      id,
+      label: entry.label?.trim() || path.basename(real) || id,
+      path: real,
+      policy,
+    };
+    this.workspaces.set(id, normalized);
+    return { ...normalized };
+  }
+
+  removeWorkspace(id: string): { removed: boolean; activeWorkspaceId: string } {
+    const key = id.trim().toLowerCase();
+    if (!this.workspaces.has(key)) {
+      throw new Error(`Unknown workspace "${id}".`);
+    }
+    if (this.workspaces.size <= 1) {
+      throw new Error("Cannot remove the last remaining workspace.");
+    }
+    this.workspaces.delete(key);
+    if (this._activeWorkspaceId === key) {
+      this._activeWorkspaceId = [...this.workspaces.keys()][0];
+    }
+    return { removed: true, activeWorkspaceId: this._activeWorkspaceId };
+  }
+
+  private resolveWorkspace(workspaceId?: string): WorkspaceEntry {
+    if (!workspaceId || !workspaceId.trim()) {
+      return this.getActiveWorkspace();
+    }
+    const key = workspaceId.trim().toLowerCase();
+    const ws = this.workspaces.get(key);
+    if (!ws) {
+      throw new Error(`Unknown workspace "${workspaceId}". Available: ${[...this.workspaces.keys()].join(", ")}`);
+    }
+    return ws;
+  }
+
+  private assertWorkspacePolicy(ws: WorkspaceEntry, required: WorkspacePolicy, actionLabel: string): void {
+    if (POLICY_RANK[ws.policy] < POLICY_RANK[required]) {
+      throw new Error(
+        `Operation "${actionLabel}" denied in workspace "${ws.id}" (policy="${ws.policy}", requires "${required}").`
+      );
+    }
+  }
+
+  getWorkspaceInfo(workspaceId?: string): {
     workspaceRoot: string;
+    activeWorkspace: WorkspaceEntry;
+    workspaces: Array<WorkspaceEntry & { active: boolean }>;
     platform: NodeJS.Platform;
     gitBranch: string | null;
     gitDirtyFiles: number | null;
     detectedTools: DetectedCliTool[];
     activeTasks: number;
+    queuedTasks: number;
+    maxConcurrentHeavy: number;
   } {
+    const ws = this.resolveWorkspace(workspaceId);
     let gitBranch: string | null = null;
     let gitDirtyFiles: number | null = null;
     try {
       const br = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd: this.workspaceRoot,
+        cwd: ws.path,
         encoding: "utf8",
         timeout: 3000,
         windowsHide: true,
       });
       if (br.status === 0) gitBranch = br.stdout.trim();
       const st = spawnSync("git", ["status", "--porcelain"], {
-        cwd: this.workspaceRoot,
+        cwd: ws.path,
         encoding: "utf8",
         timeout: 3000,
         windowsHide: true,
@@ -421,26 +598,34 @@ export class LocalAgentBridgeManager {
     }
 
     let activeTasks = 0;
+    let queuedTasks = 0;
     for (const t of this.tasks.values()) {
       if (t.status === "running") activeTasks += 1;
+      else if (t.status === "queued") queuedTasks += 1;
     }
 
     return {
-      workspaceRoot: this.workspaceRoot,
+      workspaceRoot: ws.path,
+      activeWorkspace: { ...ws },
+      workspaces: this.listWorkspaces(),
       platform: process.platform,
       gitBranch,
       gitDirtyFiles,
       detectedTools: detectLocalCliTools(),
       activeTasks,
+      queuedTasks,
+      maxConcurrentHeavy: this.maxConcurrentHeavy,
     };
   }
 
-  listFiles(opts: { subpath?: string; maxDepth?: number; maxEntries?: number; includeIgnored?: boolean } = {}): {
+  listFiles(opts: { workspace?: string; subpath?: string; maxDepth?: number; maxEntries?: number; includeIgnored?: boolean } = {}): {
+    workspaceId: string;
     root: string;
     entries: Array<{ path: string; type: "file" | "dir"; sizeBytes?: number }>;
     truncated: boolean;
   } {
-    const startDir = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+    const ws = this.resolveWorkspace(opts.workspace);
+    const startDir = resolveConfinedPath(ws.path, opts.subpath ?? ".", {
       allowSensitiveFiles: true,
     });
     if (!fs.existsSync(startDir) || !fs.statSync(startDir).isDirectory()) {
@@ -450,7 +635,7 @@ export class LocalAgentBridgeManager {
     const maxDepth = Math.min(Math.max(opts.maxDepth ?? 3, 1), 6);
     const maxEntries = Math.min(Math.max(opts.maxEntries ?? 200, 1), 1000);
     const includeIgnored = Boolean(opts.includeIgnored);
-    const isGitIgnored = includeIgnored ? () => false : loadSimpleGitignoreMatcher(this.workspaceRoot);
+    const isGitIgnored = includeIgnored ? () => false : loadSimpleGitignoreMatcher(ws.path);
     const entries: Array<{ path: string; type: "file" | "dir"; sizeBytes?: number }> = [];
     let truncated = false;
 
@@ -474,7 +659,7 @@ export class LocalAgentBridgeManager {
         if (!includeIgnored && item.isDirectory() && DEFAULT_IGNORE_DIRS.has(item.name)) continue;
         const full = path.join(dir, item.name);
         if (!this.allowSensitiveFiles && isSensitiveFilename(full)) continue;
-        const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+        const rel = path.relative(ws.path, full).replace(/\\/g, "/");
         if (!includeIgnored && isGitIgnored(rel, item.isDirectory())) continue;
         if (item.isDirectory()) {
           entries.push({ path: rel, type: "dir" });
@@ -495,13 +680,15 @@ export class LocalAgentBridgeManager {
 
     walk(startDir, 1);
     return {
-      root: path.relative(this.workspaceRoot, startDir).replace(/\\/g, "/") || ".",
+      workspaceId: ws.id,
+      root: path.relative(ws.path, startDir).replace(/\\/g, "/") || ".",
       entries,
       truncated,
     };
   }
 
-  readFile(opts: { filePath: string; offsetLine?: number; limitLines?: number }): {
+  readFile(opts: { workspace?: string; filePath: string; offsetLine?: number; limitLines?: number }): {
+    workspaceId: string;
     path: string;
     totalLines: number;
     offsetLine: number;
@@ -509,7 +696,8 @@ export class LocalAgentBridgeManager {
     truncated: boolean;
     content: string;
   } {
-    const resolved = resolveConfinedPath(this.workspaceRoot, opts.filePath, {
+    const ws = this.resolveWorkspace(opts.workspace);
+    const resolved = resolveConfinedPath(ws.path, opts.filePath, {
       allowSensitiveFiles: this.allowSensitiveFiles,
     });
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -526,7 +714,8 @@ export class LocalAgentBridgeManager {
     const numbered = slice.map((line, i) => `${offset + i}: ${line}`).join("\n");
 
     return {
-      path: path.relative(this.workspaceRoot, resolved).replace(/\\/g, "/"),
+      workspaceId: ws.id,
+      path: path.relative(ws.path, resolved).replace(/\\/g, "/"),
       totalLines: allLines.length,
       offsetLine: offset,
       returnedLines: slice.length,
@@ -535,36 +724,44 @@ export class LocalAgentBridgeManager {
     };
   }
 
-  writeFile(opts: { filePath: string; content: string }): {
+  writeFile(opts: { workspace?: string; filePath: string; content: string }): {
+    workspaceId: string;
     path: string;
     bytesWritten: number;
   } {
-    const resolved = resolveConfinedPath(this.workspaceRoot, opts.filePath, {
+    const ws = this.resolveWorkspace(opts.workspace);
+    this.assertWorkspacePolicy(ws, "code-edit", "local_write_file");
+    const resolved = resolveConfinedPath(ws.path, opts.filePath, {
       allowSensitiveFiles: this.allowSensitiveFiles,
     });
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
     fs.writeFileSync(resolved, opts.content, "utf8");
     return {
-      path: path.relative(this.workspaceRoot, resolved).replace(/\\/g, "/"),
+      workspaceId: ws.id,
+      path: path.relative(ws.path, resolved).replace(/\\/g, "/"),
       bytesWritten: Buffer.byteLength(opts.content, "utf8"),
     };
   }
 
   editFile(opts: {
+    workspace?: string;
     filePath: string;
     oldText: string;
     newText: string;
     replaceAll?: boolean;
   }): {
+    workspaceId: string;
     path: string;
     replacements: number;
     bytesWritten: number;
     diffPreview: string;
   } {
+    const ws = this.resolveWorkspace(opts.workspace);
+    this.assertWorkspacePolicy(ws, "code-edit", "local_edit_file");
     if (!opts.oldText) {
       throw new Error("old_text must be a non-empty string.");
     }
-    const resolved = resolveConfinedPath(this.workspaceRoot, opts.filePath, {
+    const resolved = resolveConfinedPath(ws.path, opts.filePath, {
       allowSensitiveFiles: this.allowSensitiveFiles,
     });
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -594,7 +791,7 @@ export class LocalAgentBridgeManager {
     const replacements = opts.replaceAll ? matchCount : 1;
 
     fs.writeFileSync(resolved, updated, "utf8");
-    const relPath = path.relative(this.workspaceRoot, resolved).replace(/\\/g, "/");
+    const relPath = path.relative(ws.path, resolved).replace(/\\/g, "/");
     const removedLines = opts.oldText.split(/\r?\n/).map((l) => `- ${l}`);
     const addedLines = opts.newText.split(/\r?\n/).map((l) => `+ ${l}`);
     const diffPreview = [
@@ -606,6 +803,7 @@ export class LocalAgentBridgeManager {
     ].join("\n");
 
     return {
+      workspaceId: ws.id,
       path: relPath,
       replacements,
       bytesWritten: Buffer.byteLength(updated, "utf8"),
@@ -614,6 +812,7 @@ export class LocalAgentBridgeManager {
   }
 
   searchText(opts: {
+    workspace?: string;
     query: string;
     subpath?: string;
     glob?: string;
@@ -621,26 +820,27 @@ export class LocalAgentBridgeManager {
     caseSensitive?: boolean;
     maxMatches?: number;
   }): {
+    workspaceId: string;
     root: string;
     query: string;
     engine: "ripgrep" | "node";
     matches: Array<{ path: string; line: number; text: string }>;
     truncated: boolean;
   } {
+    const ws = this.resolveWorkspace(opts.workspace);
     const query = (opts.query ?? "").trim();
     if (!query) {
       throw new Error("query must be a non-empty string.");
     }
-    const startDir = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+    const startDir = resolveConfinedPath(ws.path, opts.subpath ?? ".", {
       allowSensitiveFiles: true,
     });
     if (!fs.existsSync(startDir)) {
       throw new Error(`Search path does not exist: ${opts.subpath ?? "."}`);
     }
     const maxMatches = Math.min(Math.max(1, opts.maxMatches ?? 50), 200);
-    const rootRel = path.relative(this.workspaceRoot, startDir).replace(/\\/g, "/") || ".";
+    const rootRel = path.relative(ws.path, startDir).replace(/\\/g, "/") || ".";
 
-    // Fast path: ripgrep (rg --json) with shell: false
     const rgArgs = ["--json", "--no-heading", "--max-filesize", "1M"];
     if (!opts.regex) rgArgs.push("--fixed-strings");
     if (!opts.caseSensitive) rgArgs.push("--ignore-case");
@@ -678,7 +878,7 @@ export class LocalAgentBridgeManager {
               break;
             }
             matches.push({
-              path: path.relative(this.workspaceRoot, fullPath).replace(/\\/g, "/"),
+              path: path.relative(ws.path, fullPath).replace(/\\/g, "/"),
               line: ev.data.line_number ?? 1,
               text: (ev.data.lines?.text ?? "").replace(/\r?\n$/, "").slice(0, 300),
             });
@@ -686,16 +886,13 @@ export class LocalAgentBridgeManager {
             // ignore malformed JSONL line
           }
         }
-        return { root: rootRel, query, engine: "ripgrep", matches, truncated };
+        return { workspaceId: ws.id, root: rootRel, query, engine: "ripgrep", matches, truncated };
       }
     } catch {
       // fall through to pure-Node search
     }
 
-    // Pure-Node fallback
-    const matcher = opts.regex
-      ? new RegExp(query, opts.caseSensitive ? "" : "i")
-      : null;
+    const matcher = opts.regex ? new RegExp(query, opts.caseSensitive ? "" : "i") : null;
     const needleLower = opts.caseSensitive ? query : query.toLowerCase();
     const globRe = opts.glob?.trim()
       ? new RegExp(
@@ -709,7 +906,7 @@ export class LocalAgentBridgeManager {
           "i"
         )
       : null;
-    const isGitIgnored = loadSimpleGitignoreMatcher(this.workspaceRoot);
+    const isGitIgnored = loadSimpleGitignoreMatcher(ws.path);
     const matches: Array<{ path: string; line: number; text: string }> = [];
     let truncated = false;
 
@@ -718,7 +915,7 @@ export class LocalAgentBridgeManager {
       if (!this.allowSensitiveFiles && isSensitiveFilename(full)) return;
       const ext = path.extname(full).toLowerCase();
       if (DEFAULT_IGNORE_EXTS.has(ext)) return;
-      const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+      const rel = path.relative(ws.path, full).replace(/\\/g, "/");
       if (globRe && !globRe.test(path.basename(full)) && !globRe.test(rel)) return;
       let st: fs.Stats;
       try {
@@ -733,7 +930,6 @@ export class LocalAgentBridgeManager {
       } catch {
         return;
       }
-      // Skip binary files containing NUL byte in first 4KB
       if (buf.subarray(0, 4096).includes(0)) return;
       const lines = buf.toString("utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
@@ -762,7 +958,7 @@ export class LocalAgentBridgeManager {
       for (const item of items) {
         if (truncated) return;
         const full = path.join(dir, item.name);
-        const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+        const rel = path.relative(ws.path, full).replace(/\\/g, "/");
         if (item.isDirectory()) {
           if (DEFAULT_IGNORE_DIRS.has(item.name) || isGitIgnored(rel, true)) continue;
           walk(full, depth + 1);
@@ -779,22 +975,25 @@ export class LocalAgentBridgeManager {
       walk(startDir, 0);
     }
 
-    return { root: rootRel, query, engine: "node", matches, truncated };
+    return { workspaceId: ws.id, root: rootRel, query, engine: "node", matches, truncated };
   }
 
   gitInspect(opts: {
+    workspace?: string;
     action: "status" | "diff" | "diff_stat" | "log" | "branch";
     subpath?: string;
     file?: string;
     limit?: number;
   }): {
+    workspaceId: string;
     action: string;
     workdir: string;
     exitCode: number | null;
     output: string;
     truncated: boolean;
   } {
-    const cwd = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+    const ws = this.resolveWorkspace(opts.workspace);
+    const cwd = resolveConfinedPath(ws.path, opts.subpath ?? ".", {
       allowSensitiveFiles: true,
     });
     const limit = Math.min(Math.max(1, opts.limit ?? 15), 50);
@@ -820,7 +1019,7 @@ export class LocalAgentBridgeManager {
     }
 
     if ((opts.action === "diff" || opts.action === "diff_stat") && opts.file && opts.file.trim()) {
-      const target = resolveConfinedPath(this.workspaceRoot, opts.file.trim(), {
+      const target = resolveConfinedPath(ws.path, opts.file.trim(), {
         allowSensitiveFiles: this.allowSensitiveFiles,
       });
       const rel = path.relative(cwd, target).replace(/\\/g, "/");
@@ -840,8 +1039,9 @@ export class LocalAgentBridgeManager {
     const MAX_OUT = 32 * 1024;
     const truncated = combined.length > MAX_OUT;
     return {
+      workspaceId: ws.id,
       action: opts.action,
-      workdir: path.relative(this.workspaceRoot, cwd).replace(/\\/g, "/") || ".",
+      workdir: path.relative(ws.path, cwd).replace(/\\/g, "/") || ".",
       exitCode: res.status,
       output: truncated ? combined.slice(0, MAX_OUT) + "\n[...output truncated...]" : combined,
       truncated,
@@ -849,10 +1049,12 @@ export class LocalAgentBridgeManager {
   }
 
   async runCommand(opts: {
+    workspace?: string;
     command: string;
     subpath?: string;
     timeoutMs?: number;
   }): Promise<{
+    workspaceId: string;
     command: string;
     workdir: string;
     exitCode: number | null;
@@ -861,7 +1063,9 @@ export class LocalAgentBridgeManager {
     stdout: string;
     stderr: string;
   }> {
-    const cwd = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+    const ws = this.resolveWorkspace(opts.workspace);
+    this.assertWorkspacePolicy(ws, "full-cli", "local_run_command");
+    const cwd = resolveConfinedPath(ws.path, opts.subpath ?? ".", {
       allowSensitiveFiles: true,
     });
     const timeoutMs = Math.min(Math.max(1000, opts.timeoutMs ?? this.commandTimeoutMs), 120000);
@@ -883,7 +1087,7 @@ export class LocalAgentBridgeManager {
       const timer = setTimeout(() => {
         timedOut = true;
         try {
-          child.kill("SIGTERM");
+          killTaskTree(child);
         } catch {
           // ignore
         }
@@ -908,8 +1112,9 @@ export class LocalAgentBridgeManager {
       child.once("close", (code) => {
         clearTimeout(timer);
         resolve({
+          workspaceId: ws.id,
           command: opts.command,
-          workdir: path.relative(this.workspaceRoot, cwd).replace(/\\/g, "/") || ".",
+          workdir: path.relative(ws.path, cwd).replace(/\\/g, "/") || ".",
           exitCode: code,
           timedOut,
           elapsedMs: Date.now() - start,
@@ -920,26 +1125,58 @@ export class LocalAgentBridgeManager {
     });
   }
 
-  dispatchTask(opts: {
-    agent: LocalAgentKind;
-    prompt: string;
-    subpath?: string;
-    timeoutMs?: number;
-  }): AgentTaskSummary {
-    const cwd = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
-      allowSensitiveFiles: true,
-    });
-    const taskId = `task_${crypto.randomBytes(6).toString("hex")}`;
-    const timeoutMs = Math.min(
-      Math.max(5000, opts.timeoutMs ?? this.maxTaskRuntimeMs),
-      30 * 60 * 1000
-    );
+  private countRunningTasks(): number {
+    let n = 0;
+    for (const r of this.tasks.values()) {
+      if (r.status === "running") n += 1;
+    }
+    return n;
+  }
 
-    let child: ChildProcess;
-    const spec = buildAgentCommandSpec(opts.agent, opts.prompt);
-    if (spec.useShell) {
-      child = spawn(opts.prompt, {
+  private persistTasks(): void {
+    const records: PersistedTaskRecord[] = [...this.tasks.values()].map((r) => ({
+      taskId: r.taskId,
+      agent: r.agent,
+      prompt: r.prompt.slice(0, 500),
+      workspaceId: r.workspaceId,
+      workdir: r.workdir,
+      status: r.status,
+      startedAtMs: r.startedAtMs,
+      finishedAtMs: r.finishedAtMs,
+      exitCode: r.exitCode,
+      logTail: r.logs.slice(-4000),
+      logChars: r.logs.length,
+      gitDiffStat: r.gitDiffStat,
+    }));
+    this.taskStore.save(records);
+  }
+
+  private captureGitDiffStat(cwd: string): string | null {
+    try {
+      const res = spawnSync("git", ["diff", "--shortstat"], {
         cwd,
+        encoding: "utf8",
+        timeout: 2000,
+        windowsHide: true,
+        shell: false,
+      });
+      if (res.status === 0) {
+        const out = (res.stdout || "").trim();
+        return out || null;
+      }
+    } catch {
+      // not a git repo
+    }
+    return null;
+  }
+
+  private startQueuedTask(record: InternalTaskRecord): void {
+    record.status = "running";
+    const spec = buildAgentCommandSpec(record.agent, record.prompt);
+    let child: ChildProcess;
+    if (spec.useShell) {
+      child = spawn(record.prompt, {
+        cwd: record.cwdAbs,
         shell: true,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
@@ -948,43 +1185,34 @@ export class LocalAgentBridgeManager {
       const isWin = process.platform === "win32";
       const spawnArgs = isWin ? spec.args.map(escapeWindowsCmdArg) : spec.args;
       child = spawn(spec.bin, spawnArgs, {
-        cwd,
+        cwd: record.cwdAbs,
         shell: isWin,
         windowsHide: true,
         stdio: [spec.stdinPrompt !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
       });
       if (spec.stdinPrompt !== undefined && child.stdin) {
         child.stdin.on("error", () => {
-          // ignore EPIPE if child exits before consuming stdin
+          // ignore EPIPE
         });
         child.stdin.end(spec.stdinPrompt, "utf8");
       }
     }
 
-    const record: InternalTaskRecord = {
-      taskId,
-      agent: opts.agent,
-      prompt: opts.prompt,
-      workdir: path.relative(this.workspaceRoot, cwd).replace(/\\/g, "/") || ".",
-      status: "running",
-      startedAtMs: Date.now(),
-      exitCode: null,
-      logs: "",
-      child,
-    };
-
+    record.child = child;
     record.timer = setTimeout(() => {
       if (record.status === "running") {
         record.status = "timed_out";
         record.finishedAtMs = Date.now();
-        record.logs = appendBoundedLog(record.logs, `\n[agent-bridge] Task timed out after ${timeoutMs}ms\n`);
+        record.logs = appendBoundedLog(record.logs, `\n[agent-bridge] Task timed out after ${record.timeoutMs}ms\n`);
         try {
-          child.kill("SIGTERM");
+          killTaskTree(child);
         } catch {
           // ignore
         }
+        this.persistTasks();
+        this.drainQueue();
       }
-    }, timeoutMs);
+    }, record.timeoutMs);
 
     child.stdout?.on("data", (d: Buffer) => {
       record.logs = appendBoundedLog(record.logs, d.toString("utf8"));
@@ -997,6 +1225,9 @@ export class LocalAgentBridgeManager {
       record.status = "failed";
       record.finishedAtMs = Date.now();
       record.logs = appendBoundedLog(record.logs, `\n[agent-bridge] Spawn error: ${err.message}\n`);
+      record.child = undefined;
+      this.persistTasks();
+      this.drainQueue();
     });
     child.once("close", (code) => {
       if (record.timer) clearTimeout(record.timer);
@@ -1006,9 +1237,62 @@ export class LocalAgentBridgeManager {
         record.status = code === 0 ? "completed" : "failed";
       }
       record.child = undefined;
+      record.gitDiffStat = this.captureGitDiffStat(record.cwdAbs);
+      this.persistTasks();
+      this.drainQueue();
     });
+    this.persistTasks();
+  }
+
+  private drainQueue(): void {
+    while (this.countRunningTasks() < this.maxConcurrentHeavy && this.taskQueue.length > 0) {
+      const nextId = this.taskQueue.shift()!;
+      const rec = this.tasks.get(nextId);
+      if (rec && rec.status === "queued") {
+        this.startQueuedTask(rec);
+      }
+    }
+  }
+
+  dispatchTask(opts: {
+    workspace?: string;
+    agent: LocalAgentKind;
+    prompt: string;
+    subpath?: string;
+    timeoutMs?: number;
+  }): AgentTaskSummary {
+    const ws = this.resolveWorkspace(opts.workspace);
+    this.assertWorkspacePolicy(ws, "full-cli", "agent_dispatch_task");
+    const cwd = resolveConfinedPath(ws.path, opts.subpath ?? ".", {
+      allowSensitiveFiles: true,
+    });
+    const taskId = `task_${crypto.randomBytes(6).toString("hex")}`;
+    const timeoutMs = Math.min(
+      Math.max(5000, opts.timeoutMs ?? this.maxTaskRuntimeMs),
+      30 * 60 * 1000
+    );
+
+    const record: InternalTaskRecord = {
+      taskId,
+      agent: opts.agent,
+      prompt: opts.prompt,
+      workspaceId: ws.id,
+      cwdAbs: cwd,
+      workdir: path.relative(ws.path, cwd).replace(/\\/g, "/") || ".",
+      timeoutMs,
+      status: "queued",
+      startedAtMs: Date.now(),
+      exitCode: null,
+      logs: "",
+    };
 
     this.tasks.set(taskId, record);
+    if (this.countRunningTasks() < this.maxConcurrentHeavy) {
+      this.startQueuedTask(record);
+    } else {
+      this.taskQueue.push(taskId);
+      this.persistTasks();
+    }
     return this.toSummary(record);
   }
 
@@ -1057,6 +1341,15 @@ export class LocalAgentBridgeManager {
     if (!rec) {
       throw new Error(`Unknown task_id "${taskId}".`);
     }
+    if (rec.status === "queued") {
+      const qIdx = this.taskQueue.indexOf(taskId);
+      if (qIdx >= 0) this.taskQueue.splice(qIdx, 1);
+      rec.status = "stopped";
+      rec.finishedAtMs = Date.now();
+      rec.logs = appendBoundedLog(rec.logs, "\n[agent-bridge] Queued task cancelled by user request.\n");
+      this.persistTasks();
+      return this.toSummary(rec);
+    }
     if (rec.status === "running" && rec.child) {
       rec.status = "stopped";
       rec.finishedAtMs = Date.now();
@@ -1067,11 +1360,14 @@ export class LocalAgentBridgeManager {
         // ignore
       }
       rec.logs = appendBoundedLog(rec.logs, "\n[agent-bridge] Task stopped by user request.\n");
+      this.persistTasks();
+      this.drainQueue();
     }
     return this.toSummary(rec);
   }
 
   dispose(): void {
+    this.taskQueue.length = 0;
     for (const rec of this.tasks.values()) {
       if (rec.timer) clearTimeout(rec.timer);
       if (rec.child && rec.status === "running") {
@@ -1082,22 +1378,27 @@ export class LocalAgentBridgeManager {
         }
       }
     }
+    this.persistTasks();
   }
 
   private toSummary(rec: InternalTaskRecord): AgentTaskSummary {
     const endMs = rec.finishedAtMs ?? Date.now();
+    const qIdx = rec.status === "queued" ? this.taskQueue.indexOf(rec.taskId) : -1;
     return {
       taskId: rec.taskId,
       agent: rec.agent,
       prompt: rec.prompt.slice(0, 200),
+      workspaceId: rec.workspaceId,
       workdir: rec.workdir,
       status: rec.status,
+      ...(qIdx >= 0 ? { queuePosition: qIdx + 1 } : {}),
       startedAt: new Date(rec.startedAtMs).toISOString(),
       ...(rec.finishedAtMs ? { finishedAt: new Date(rec.finishedAtMs).toISOString() } : {}),
       elapsedMs: endMs - rec.startedAtMs,
       exitCode: rec.exitCode,
       logChars: rec.logs.length,
       tailOutput: rec.logs.slice(-1500),
+      ...(rec.gitDiffStat !== undefined ? { gitDiffStat: rec.gitDiffStat } : {}),
     };
   }
 }
@@ -1118,13 +1419,15 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Workspace & Local Agents Info",
       description:
-        "Inspect the sandboxed workspace root, git branch/dirty count, available local CLI agents (codex, claude, dsh, python, node), and active background task count.",
-      inputSchema: {},
+        "Inspect registered workspaces (with read-only/code-edit/full-cli policies), active workspace git status, available local CLI agents, and running/queued task counts.",
+      inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id to inspect (defaults to active workspace)."),
+      },
       annotations: READ_ONLY_LOCAL,
     },
-    async () => {
+    async (args) => {
       try {
-        return okJson(bridge.getWorkspaceInfo());
+        return okJson(bridge.getWorkspaceInfo(args.workspace));
       } catch (err) {
         return errResult(err);
       }
@@ -1136,8 +1439,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "List Workspace Files",
       description:
-        "List files and directories inside the sandboxed workspace root (zero local LLM cost; skips build artifacts, .gitignore matches, and huge QC scratch files by default).",
+        "List files and directories inside a sandboxed workspace (zero local LLM cost; skips build artifacts, .gitignore matches, and huge QC scratch files by default).",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         subpath: z.string().optional().describe("Relative directory path inside workspace (default: '.')."),
         max_depth: z.number().int().min(1).max(6).optional().describe("Maximum directory depth (default: 3)."),
         max_entries: z.number().int().min(1).max(1000).optional().describe("Maximum entries returned (default: 200)."),
@@ -1149,6 +1453,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.listFiles({
+            workspace: args.workspace,
             subpath: args.subpath,
             maxDepth: args.max_depth,
             maxEntries: args.max_entries,
@@ -1166,8 +1471,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Search Workspace Text",
       description:
-        "Read-only full-text or regex search inside the sandboxed workspace (uses ripgrep when available, with pure-Node fallback; zero local LLM cost).",
+        "Read-only full-text or regex search inside a sandboxed workspace (uses ripgrep when available, with pure-Node fallback; zero local LLM cost).",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         query: z.string().describe("Text or regex pattern to search for."),
         subpath: z.string().optional().describe("Optional relative subdirectory or file inside workspace."),
         glob: z.string().optional().describe("Optional filename glob filter (e.g. '*.ts', '*.py')."),
@@ -1181,6 +1487,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.searchText({
+            workspace: args.workspace,
             query: args.query,
             subpath: args.subpath,
             glob: args.glob,
@@ -1200,8 +1507,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Inspect Git Status / Diff / Log",
       description:
-        "Read-only Git inspection inside the sandboxed workspace (status, diff, diff_stat, log, branch) without triggering write confirmations.",
+        "Read-only Git inspection inside a sandboxed workspace (status, diff, diff_stat, log, branch) without triggering write confirmations.",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         action: z
           .enum(["status", "diff", "diff_stat", "log", "branch"])
           .describe("Read-only git subcommand to execute."),
@@ -1215,6 +1523,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.gitInspect({
+            workspace: args.workspace,
             action: args.action,
             subpath: args.subpath,
             file: args.file,
@@ -1232,8 +1541,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Read Workspace File",
       description:
-        "Read a UTF-8 text file inside the sandboxed workspace root with line numbers (sensitive credential files like .env / *.key are blocked by default).",
+        "Read a UTF-8 text file inside a sandboxed workspace with line numbers (sensitive credential files like .env / *.key are blocked by default).",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         path: z.string().describe("Relative file path inside workspace."),
         offset_line: z.number().int().min(1).optional().describe("1-based starting line number (default: 1)."),
         limit_lines: z.number().int().min(1).max(1000).optional().describe("Maximum lines to read (default: 200)."),
@@ -1244,6 +1554,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.readFile({
+            workspace: args.workspace,
             filePath: args.path,
             offsetLine: args.offset_line,
             limitLines: args.limit_lines,
@@ -1260,8 +1571,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Edit Workspace File (Exact Patch)",
       description:
-        "[Write] Apply a targeted block replacement to an existing UTF-8 text file inside the sandboxed workspace and return a unified diff preview.",
+        "[Write] Apply a targeted block replacement to an existing UTF-8 text file inside a writable workspace and return a unified diff preview.",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         path: z.string().describe("Relative file path inside workspace."),
         old_text: z.string().describe("Exact existing text block to replace (must match uniquely unless replace_all is true)."),
         new_text: z.string().describe("Replacement text."),
@@ -1273,6 +1585,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.editFile({
+            workspace: args.workspace,
             filePath: args.path,
             oldText: args.old_text,
             newText: args.new_text,
@@ -1290,8 +1603,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Write Workspace File",
       description:
-        "[Write] Create or update a UTF-8 text file inside the sandboxed workspace root.",
+        "[Write] Create or update a UTF-8 text file inside a writable workspace.",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         path: z.string().describe("Relative file path inside workspace."),
         content: z.string().describe("Full UTF-8 text content to write."),
       },
@@ -1299,7 +1613,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     },
     async (args) => {
       try {
-        return okJson(bridge.writeFile({ filePath: args.path, content: args.content }));
+        return okJson(bridge.writeFile({ workspace: args.workspace, filePath: args.path, content: args.content }));
       } catch (err) {
         return errResult(err);
       }
@@ -1311,8 +1625,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Run Local Command",
       description:
-        "[Write] Execute a bounded command inside the sandboxed workspace (e.g. git status, npm test, python scripts) with zero local LLM token cost.",
+        "[Write] Execute a bounded command inside a full-cli workspace (e.g. git status, npm test, python scripts) with zero local LLM token cost.",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         command: z.string().describe("Command string to execute inside workspace."),
         subpath: z.string().optional().describe("Optional relative subdirectory inside workspace."),
         timeout_ms: z.number().int().min(1000).max(120000).optional().describe("Timeout in ms (default: 30000)."),
@@ -1323,6 +1638,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           await bridge.runCommand({
+            workspace: args.workspace,
             command: args.command,
             subpath: args.subpath,
             timeoutMs: args.timeout_ms,
@@ -1339,8 +1655,9 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Dispatch Async Local Agent Task",
       description:
-        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, dsh, agy, gemini, opencode, or shell) in the background. Returns immediately with task_id to prevent cloud HTTP timeouts.",
+        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, dsh, agy, gemini, opencode, or shell) in the background (auto-queues when concurrency limit is reached).",
       inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         agent: z
           .enum(["codex", "claude", "dsh", "agy", "gemini", "opencode", "shell"])
           .describe("Local runner to dispatch: codex, claude, dsh, agy, gemini, opencode, or shell."),
@@ -1354,6 +1671,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       try {
         return okJson(
           bridge.dispatchTask({
+            workspace: args.workspace,
             agent: args.agent,
             prompt: args.prompt,
             subpath: args.subpath,

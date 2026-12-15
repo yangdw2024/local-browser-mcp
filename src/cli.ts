@@ -40,6 +40,7 @@ import {
 } from "./auto-installer.js";
 import { startGuiWizard } from "./gui-wizard.js";
 import { checkAdapter, initAdapter, listAdapters, runAdapter } from "./adapters.js";
+import { getAutostartStatus, installAutostart, uninstallAutostart } from "./autostart.js";
 import type { HttpAuthMode, SecurityMode, ServerConfig, WritePolicy } from "./types.js";
 
 const VALUE_FLAGS = new Set([
@@ -879,7 +880,34 @@ async function main(): Promise<void> {
         else console.log(JSON.stringify(res, null, 2));
         return;
       }
-      if (sub === "init") {
+      if (sub === "autostart") {
+      const action = (positional[2] || "status").toLowerCase();
+      try {
+        let res: unknown;
+        if (action === "install" || action === "enable") {
+          res = installAutostart({
+            configPath: typeof flags.config === "string" ? flags.config : undefined,
+            dryRun: Boolean(flags["dry-run"]),
+          });
+        } else if (action === "uninstall" || action === "disable") {
+          res = uninstallAutostart({ dryRun: Boolean(flags["dry-run"]) });
+        } else if (action === "status") {
+          res = getAutostartStatus();
+        } else {
+          throw new Error(`Unknown autostart action "${action}". Use status | install | uninstall.`);
+        }
+        if (flags.json) emitJsonOk(res);
+        else console.log(JSON.stringify(res, null, 2));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) emitJsonErr("autostart_failed", msg);
+        else console.error(msg);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (sub === "init") {
         const name = typeof flags.name === "string" ? flags.name : positional[2];
         if (!name) {
           throw new Error("Usage: local-browser-mcp adapter init <name> [--url <template>] [--domain <host>] [--mode cdp-extract|fetch-json]");
@@ -990,6 +1018,33 @@ async function main(): Promise<void> {
     const configPath =
       typeof flags.config === "string" ? flags.config : getDefaultGatewayConfigPath();
 
+    if (sub === "autostart") {
+      const action = (positional[2] || "status").toLowerCase();
+      try {
+        let res: unknown;
+        if (action === "install" || action === "enable") {
+          res = installAutostart({
+            configPath: typeof flags.config === "string" ? flags.config : undefined,
+            dryRun: Boolean(flags["dry-run"]),
+          });
+        } else if (action === "uninstall" || action === "disable") {
+          res = uninstallAutostart({ dryRun: Boolean(flags["dry-run"]) });
+        } else if (action === "status") {
+          res = getAutostartStatus();
+        } else {
+          throw new Error(`Unknown autostart action "${action}". Use status | install | uninstall.`);
+        }
+        if (flags.json) emitJsonOk(res);
+        else console.log(JSON.stringify(res, null, 2));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) emitJsonErr("autostart_failed", msg);
+        else console.error(msg);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     if (sub === "init") {
       const created = initSampleGatewayConfig(configPath);
       console.log(
@@ -1074,6 +1129,11 @@ async function main(): Promise<void> {
           typeof flags.workspace === "string"
             ? flags.workspace
             : fileCfg.agentWorkspace || process.cwd(),
+        workspaces: fileCfg.workspaces,
+        activeWorkspaceId: fileCfg.activeWorkspaceId,
+        maxConcurrentHeavy: fileCfg.maxConcurrentHeavy,
+        tasksStorePath: fileCfg.tasksStorePath,
+        configPath,
         auth,
         upstreams: fileCfg.upstreams ?? [],
       },

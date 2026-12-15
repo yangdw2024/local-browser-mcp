@@ -444,6 +444,48 @@ export function createSidecarHtml() {
       </div>
 
       <div id="gwSecretBox" style="margin-top:8px;"></div>
+
+      <div id="workspaceMgrBox" class="kv-row" style="margin-top:6px; flex-wrap:wrap; display:none;">
+        <div class="kv-main" style="flex:1 1 200px;">
+          <div class="kv-title" data-i18n="wsRegistryTitle">多工作区热切换 (无需重启网关)</div>
+          <div class="input-row" style="margin-top:4px;">
+            <select id="wsSelect"></select>
+            <button id="wsToggleAddBtn" class="sm" type="button">+ 新增</button>
+            <button id="wsRemoveBtn" class="danger sm" type="button">删除</button>
+          </div>
+        </div>
+        <div id="wsAddForm" class="grid" style="width:100%; margin-top:6px; display:none;">
+          <div class="field">
+            <label>工作区 ID (slug)</label>
+            <input id="wsAddId" placeholder="calchem">
+          </div>
+          <div class="field">
+            <label>权限档位</label>
+            <select id="wsAddPolicy">
+              <option value="full-cli">full-cli (读写+CLI)</option>
+              <option value="code-edit">code-edit (仅读写代码)</option>
+              <option value="read-only">read-only (只读巡检)</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label>本地目录路径</label>
+            <div class="input-row">
+              <input id="wsAddPath" placeholder="E:\\YDW\\Trae_Gaussian">
+              <button id="wsSaveBtn" class="primary sm" type="button">保存并切换</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="kv-row" style="margin-top:6px;">
+        <div class="kv-main">
+          <div class="kv-title" data-i18n="autostartTitle">Windows / 系统开机常驻自启 (无黑框)</div>
+          <div id="autostartSub" class="kv-sub">正在检测自启状态...</div>
+        </div>
+        <div class="row">
+          <button id="autostartToggleBtn" class="toggle-off" type="button" disabled>检测中...</button>
+        </div>
+      </div>
     </div>
 
     <div class="card">
@@ -948,6 +990,9 @@ export function createSidecarHtml() {
       if (st.pid) parts.push('PID ' + st.pid);
       if (typeof st.uptimeSec === 'number') parts.push((lang === 'zh' ? '已运行 ' : 'Up ') + fmtUptime(st.uptimeSec));
       parts.push(st.managed ? (lang === 'zh' ? 'Sidecar 托管' : 'Managed') : (lang === 'zh' ? '外部常驻进程' : 'External Daemon'));
+      if (typeof st.activeTasks === 'number' || typeof st.queuedTasks === 'number') {
+        parts.push((lang === 'zh' ? '任务 ' : 'Tasks ') + (st.activeTasks || 0) + ' 跑 / ' + (st.queuedTasks || 0) + ' 排 (上限 ' + (st.maxConcurrentHeavy || 2) + ')');
+      }
       bMeta.textContent = parts.join(' · ');
       srcBadge.textContent = killed ? 'LOCKED' : ('ONLINE :' + st.port);
       srcBadge.className = 'pill ' + (killed ? 'err' : 'ok');
@@ -1099,6 +1144,25 @@ export function createSidecarHtml() {
       tStopBtn.disabled = true;
       tStopBtn.className = 'danger';
       tStopBtn.textContent = I18N[lang].stopTunnel;
+    }
+
+    // Multi-Workspace Hot Switcher
+    const wsBox = $('workspaceMgrBox');
+    const wsSel = $('wsSelect');
+    const wsList = Array.isArray(st.workspaces) ? st.workspaces : [];
+    if (st.online && st.canAdminControl && wsList.length > 0) {
+      wsBox.style.display = 'flex';
+      wsSel.innerHTML = '';
+      for (const w of wsList) {
+        const opt = document.createElement('option');
+        opt.value = w.id;
+        opt.textContent = w.id + ' [' + w.policy + '] — ' + w.path;
+        if (w.active || w.id === st.activeWorkspaceId) opt.selected = true;
+        wsSel.appendChild(opt);
+      }
+      $('wsRemoveBtn').disabled = wsList.length <= 1;
+    } else {
+      wsBox.style.display = 'none';
     }
 
     // Unified Route Control Matrix
@@ -1767,8 +1831,116 @@ export function createSidecarHtml() {
     }
   }, 4000);
 
+  let autostartInstalled = false;
+
+  async function refreshAutostart() {
+    const btn = $('autostartToggleBtn');
+    const sub = $('autostartSub');
+    try {
+      const res = await api('/api/gateway/autostart', { action: 'status' });
+      autostartInstalled = Boolean(res.installed);
+      if (!res.supported) {
+        btn.disabled = true;
+        btn.textContent = 'N/A';
+        sub.textContent = lang === 'zh' ? '当前系统不支持自动注册' : 'Unsupported platform';
+        return;
+      }
+      btn.disabled = false;
+      btn.className = autostartInstalled ? 'toggle-on' : 'toggle-off';
+      btn.textContent = autostartInstalled
+        ? (lang === 'zh' ? '已开启自启' : 'Autostart ON')
+        : (lang === 'zh' ? '未开启自启' : 'Autostart OFF');
+      sub.textContent = autostartInstalled
+        ? (res.method + ' · ' + (res.detail || res.taskName))
+        : (lang === 'zh' ? '开启后电脑重启自动后台拉起网关（配合 Tailscale --bg 实现无人值守）' : 'Auto-start gateway silently at login');
+    } catch (err) {
+      btn.disabled = false;
+      btn.className = 'toggle-off';
+      btn.textContent = lang === 'zh' ? '重试' : 'Retry';
+      sub.textContent = err.message;
+    }
+  }
+
+  $('autostartToggleBtn').addEventListener('click', async () => {
+    const btn = $('autostartToggleBtn');
+    btn.disabled = true;
+    try {
+      const action = autostartInstalled ? 'uninstall' : 'install';
+      await api('/api/gateway/autostart', { action });
+      showToast(
+        action === 'install'
+          ? (lang === 'zh' ? '已开启开机常驻自启（无黑框）' : 'Gateway autostart installed')
+          : (lang === 'zh' ? '已取消开机自启' : 'Gateway autostart removed'),
+        action === 'install' ? 'ok' : 'warn'
+      );
+      await refreshAutostart();
+    } catch (err) {
+      showToast(err.message, 'err');
+      btn.disabled = false;
+    }
+  });
+
+  $('wsSelect').addEventListener('change', async () => {
+    const id = $('wsSelect').value;
+    if (!id) return;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      const res = await api('/api/gateway/workspace/switch', { port, id });
+      if (res.activeWorkspace && res.activeWorkspace.path) {
+        $('gwWorkspace').value = res.activeWorkspace.path;
+      }
+      showToast((lang === 'zh' ? '已热切换工作区 -> ' : 'Switched workspace -> ') + id, 'ok');
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  $('wsToggleAddBtn').addEventListener('click', () => {
+    const f = $('wsAddForm');
+    f.style.display = f.style.display === 'none' ? 'grid' : 'none';
+  });
+
+  $('wsSaveBtn').addEventListener('click', async () => {
+    const btn = $('wsSaveBtn');
+    btn.disabled = true;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/workspace/upsert', {
+        port,
+        id: $('wsAddId').value.trim(),
+        path: $('wsAddPath').value.trim(),
+        policy: $('wsAddPolicy').value,
+        activate: true,
+      });
+      $('wsAddForm').style.display = 'none';
+      $('wsAddId').value = '';
+      $('wsAddPath').value = '';
+      showToast(lang === 'zh' ? '工作区已保存并热切换' : 'Workspace saved & activated', 'ok');
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('wsRemoveBtn').addEventListener('click', async () => {
+    const id = $('wsSelect').value;
+    if (!id) return;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/workspace/remove', { port, id });
+      showToast((lang === 'zh' ? '已移除工作区: ' : 'Removed workspace: ') + id, 'warn');
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
   applyLang();
   void refreshAll();
+  void refreshAutostart();
 })();
 </script>
 </body>

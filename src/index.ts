@@ -61,6 +61,15 @@ export {
   extractRpcAuditMeta,
 } from "./audit-log.js";
 export {
+  TaskStore,
+  getDefaultTasksStorePath,
+} from "./task-governor.js";
+export {
+  getAutostartStatus,
+  installAutostart,
+  uninstallAutostart,
+} from "./autostart.js";
+export {
   CLIENT_DEFINITIONS,
   detectManagedClients,
   installForClient,

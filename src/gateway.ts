@@ -457,8 +457,39 @@ export async function startMcpGateway(
   const agentBridge = mountAgent
     ? new LocalAgentBridgeManager({
         workspaceRoot: gatewayConfig.agentWorkspace || process.cwd(),
+        workspaces: gatewayConfig.workspaces,
+        activeWorkspaceId: gatewayConfig.activeWorkspaceId,
+        maxConcurrentHeavy: gatewayConfig.maxConcurrentHeavy,
+        tasksStorePath:
+          gatewayConfig.tasksStorePath === "memory"
+            ? null
+            : gatewayConfig.tasksStorePath
+              ? gatewayConfig.tasksStorePath
+              : isEphemeralTestPort
+                ? null
+                : undefined,
       })
     : null;
+
+  const persistWorkspacesToGatewayConfig = () => {
+    if (!agentBridge || !gatewayConfig.configPath) return;
+    try {
+      const existing = fs.existsSync(gatewayConfig.configPath)
+        ? (JSON.parse(fs.readFileSync(gatewayConfig.configPath, "utf8")) as Record<string, unknown>)
+        : {};
+      existing.workspaces = agentBridge.listWorkspaces().map(({ id, label, path: wsPath, policy }) => ({
+        id,
+        label,
+        path: wsPath,
+        policy,
+      }));
+      existing.activeWorkspaceId = agentBridge.activeWorkspaceId;
+      existing.agentWorkspace = agentBridge.workspaceRoot;
+      writeFileAtomicSync(gatewayConfig.configPath, JSON.stringify(existing, null, 2) + "\n", 0o600);
+    } catch {
+      // best effort config sync
+    }
+  };
 
   const upstreams = new Map<string, StdioUpstreamProxy>();
   const routeStates = new Map<string, RouteRuntimeState>();
@@ -620,7 +651,9 @@ export async function startMcpGateway(
 
     if (normalizedPath === "/_admin/status") {
       const sessions = auth.listSessions();
-      const activeTasks = agentBridge ? agentBridge.listTasks().filter((t) => t.status === "running").length : 0;
+      const tasks = agentBridge ? agentBridge.listTasks() : [];
+      const activeTasks = tasks.filter((t) => t.status === "running").length;
+      const queuedTasks = tasks.filter((t) => t.status === "queued").length;
       const addr = httpServer.address() as AddressInfo | null;
       sendJson(res, 200, {
         ok: true,
@@ -632,6 +665,9 @@ export async function startMcpGateway(
         uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
         killSwitchActive,
         workspace: agentBridge?.workspaceRoot ?? gatewayConfig.agentWorkspace ?? null,
+        activeWorkspaceId: agentBridge?.activeWorkspaceId ?? null,
+        workspaces: agentBridge ? agentBridge.listWorkspaces() : [],
+        maxConcurrentHeavy: agentBridge?.maxConcurrentHeavy ?? 2,
         publicUrl: gatewayConfig.publicUrl ?? gatewayConfig.auth.publicUrl ?? null,
         authMode: auth.mode,
         passcode: auth.mode === "oauth" ? auth.oauthPasscode : null,
@@ -642,7 +678,94 @@ export async function startMcpGateway(
         sessionsCount: sessions.filter((s) => s.hasActiveAccessToken || s.hasActiveRefreshToken).length,
         totalClients: sessions.length,
         activeTasks,
+        queuedTasks,
       });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/workspaces/list") {
+      if (!agentBridge) {
+        sendJson(res, 400, { ok: false, error: "Agent bridge is not mounted." });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        activeWorkspaceId: agentBridge.activeWorkspaceId,
+        workspaces: agentBridge.listWorkspaces(),
+      });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/workspaces/switch") {
+      if (!agentBridge) {
+        sendJson(res, 400, { ok: false, error: "Agent bridge is not mounted." });
+        return;
+      }
+      try {
+        const id = typeof body.id === "string" ? body.id : "";
+        const active = agentBridge.setActiveWorkspace(id);
+        persistWorkspacesToGatewayConfig();
+        recordAdmin(`switched workspace -> ${active.id}`);
+        sendJson(res, 200, {
+          ok: true,
+          activeWorkspace: active,
+          workspaces: agentBridge.listWorkspaces(),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (normalizedPath === "/_admin/workspaces/upsert") {
+      if (!agentBridge) {
+        sendJson(res, 400, { ok: false, error: "Agent bridge is not mounted." });
+        return;
+      }
+      try {
+        const ws = agentBridge.upsertWorkspace({
+          id: String(body.id ?? ""),
+          label: typeof body.label === "string" ? body.label : undefined,
+          path: String(body.path ?? ""),
+          policy:
+            body.policy === "read-only" || body.policy === "code-edit" || body.policy === "full-cli"
+              ? body.policy
+              : "full-cli",
+        });
+        if (body.activate === true) {
+          agentBridge.setActiveWorkspace(ws.id);
+        }
+        persistWorkspacesToGatewayConfig();
+        recordAdmin(`upserted workspace ${ws.id} (${ws.policy})`);
+        sendJson(res, 200, {
+          ok: true,
+          workspace: ws,
+          activeWorkspaceId: agentBridge.activeWorkspaceId,
+          workspaces: agentBridge.listWorkspaces(),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (normalizedPath === "/_admin/workspaces/remove") {
+      if (!agentBridge) {
+        sendJson(res, 400, { ok: false, error: "Agent bridge is not mounted." });
+        return;
+      }
+      try {
+        const resRem = agentBridge.removeWorkspace(String(body.id ?? ""));
+        persistWorkspacesToGatewayConfig();
+        recordAdmin(`removed workspace ${String(body.id ?? "")}`);
+        sendJson(res, 200, {
+          ok: true,
+          ...resRem,
+          workspaces: agentBridge.listWorkspaces(),
+        });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
       return;
     }
 
