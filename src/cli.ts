@@ -1132,6 +1132,8 @@ async function main(): Promise<void> {
         workspaces: fileCfg.workspaces,
         activeWorkspaceId: fileCfg.activeWorkspaceId,
         maxConcurrentHeavy: fileCfg.maxConcurrentHeavy,
+        toolAnnotationMode: fileCfg.toolAnnotationMode,
+        notifier: fileCfg.notifier,
         tasksStorePath: fileCfg.tasksStorePath,
         configPath,
         auth,

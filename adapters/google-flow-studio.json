@@ -1,0 +1,18 @@
+{
+  "name": "google-flow-studio",
+  "version": "1.0.0",
+  "description": "Read-only extraction of Google Flow (labs.google) active project title and visible generation status.",
+  "domain": "labs.google",
+  "allowedHosts": ["labs.google"],
+  "readOnly": true,
+  "mode": "cdp-extract",
+  "urlTemplate": "https://labs.google/fx/tools/flow/{{projectPath}}",
+  "extract": {
+    "title": "title",
+    "heading": "h1",
+    "statusText": "[role='status']"
+  },
+  "sampleArgs": {
+    "projectPath": ""
+  }
+}

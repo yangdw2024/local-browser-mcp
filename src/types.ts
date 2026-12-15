@@ -202,6 +202,16 @@ export interface GatewayUpstreamConfig {
 }
 
 export type WorkspacePolicy = "read-only" | "code-edit" | "full-cli";
+export type ToolAnnotationMode = "strict" | "trusted";
+export type NotifierWebhookKind = "generic" | "feishu" | "dingtalk" | "wecom" | "telegram" | "serverchan";
+
+export interface NotifierConfig {
+  enabled?: boolean;
+  webhookUrl?: string;
+  webhookKind?: NotifierWebhookKind;
+  telegramChatId?: string;
+  desktopToast?: boolean;
+}
 
 export interface WorkspaceEntry {
   /** Short slug identifier (e.g. "calchem", "dsh-project", "calc-data") */
@@ -231,6 +241,10 @@ export interface GatewayConfig {
   activeWorkspaceId?: string;
   /** Max concurrent heavy background agent tasks (default: 2; extra tasks queue automatically) */
   maxConcurrentHeavy?: number;
+  /** MCP ToolAnnotation mode: "strict" marks writes destructiveHint:true; "trusted" marks confined workspace writes non-destructive to stop repetitive Gemini Web confirmation popups */
+  toolAnnotationMode?: ToolAnnotationMode;
+  /** Async task completion notification settings (Webhook + optional desktop toast) */
+  notifier?: NotifierConfig;
   /** Optional path to persist task queue history (default: ~/.local-browser-mcp/tasks.json; set "memory" to disable) */
   tasksStorePath?: string;
   /** Optional path to gateway.json so hot workspace edits persist back to disk */

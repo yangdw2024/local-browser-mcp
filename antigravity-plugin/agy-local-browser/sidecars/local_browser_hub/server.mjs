@@ -108,6 +108,10 @@ export async function startServer({
   registerPostOnly('/api/gateway/workspace/upsert', data => activeService.upsertWorkspace(data));
   registerPostOnly('/api/gateway/workspace/remove', data => activeService.removeWorkspace(data));
   registerPostOnly('/api/gateway/autostart', data => activeService.autostart(data));
+  registerPostOnly('/api/gateway/agent-settings', data => activeService.updateAgentSettings(data));
+  registerPostOnly('/api/gateway/notifier/update', data => activeService.updateNotifier(data));
+  registerPostOnly('/api/gateway/notifier/test', data => activeService.testNotifier(data));
+  registerPostOnly('/api/adapters/list', () => activeService.listAdapters());
   registerPostOnly('/api/tunnel/start', data => activeService.startTunnel(data));
   registerPostOnly('/api/tunnel/stop', data => activeService.stopTunnel(data));
   registerPostOnly('/api/tunnel/verify', data => activeService.verifyTunnel(data));

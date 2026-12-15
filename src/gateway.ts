@@ -19,6 +19,7 @@ import { createAgentBridgeMcpServer, LocalAgentBridgeManager } from "./agent-bri
 import { AuditLedger, extractRpcAuditMeta, getDefaultAuditLogPath } from "./audit-log.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { createDefaultConfig, createMcpServer, PACKAGE_VERSION } from "./mcp-server.js";
+import { TaskNotifier } from "./notifier.js";
 import { HttpAuthController, isLoopbackAddress, writeFileAtomicSync } from "./oauth.js";
 import {
   HttpPayloadError,
@@ -454,12 +455,16 @@ export async function startMcpGateway(
       )
     : null;
 
+  const notifier = new TaskNotifier(gatewayConfig.notifier ?? {});
+
   const agentBridge = mountAgent
     ? new LocalAgentBridgeManager({
         workspaceRoot: gatewayConfig.agentWorkspace || process.cwd(),
         workspaces: gatewayConfig.workspaces,
         activeWorkspaceId: gatewayConfig.activeWorkspaceId,
         maxConcurrentHeavy: gatewayConfig.maxConcurrentHeavy,
+        toolAnnotationMode: gatewayConfig.toolAnnotationMode ?? "strict",
+        notifier,
         tasksStorePath:
           gatewayConfig.tasksStorePath === "memory"
             ? null
@@ -471,24 +476,31 @@ export async function startMcpGateway(
       })
     : null;
 
-  const persistWorkspacesToGatewayConfig = () => {
-    if (!agentBridge || !gatewayConfig.configPath) return;
+  const persistGatewaySettingsToConfig = (patch: Record<string, unknown>) => {
+    if (!gatewayConfig.configPath) return;
     try {
       const existing = fs.existsSync(gatewayConfig.configPath)
         ? (JSON.parse(fs.readFileSync(gatewayConfig.configPath, "utf8")) as Record<string, unknown>)
         : {};
-      existing.workspaces = agentBridge.listWorkspaces().map(({ id, label, path: wsPath, policy }) => ({
-        id,
-        label,
-        path: wsPath,
-        policy,
-      }));
-      existing.activeWorkspaceId = agentBridge.activeWorkspaceId;
-      existing.agentWorkspace = agentBridge.workspaceRoot;
+      Object.assign(existing, patch);
       writeFileAtomicSync(gatewayConfig.configPath, JSON.stringify(existing, null, 2) + "\n", 0o600);
     } catch {
       // best effort config sync
     }
+  };
+
+  const persistWorkspacesToGatewayConfig = () => {
+    if (!agentBridge || !gatewayConfig.configPath) return;
+    persistGatewaySettingsToConfig({
+      workspaces: agentBridge.listWorkspaces().map(({ id, label, path: wsPath, policy }) => ({
+        id,
+        label,
+        path: wsPath,
+        policy,
+      })),
+      activeWorkspaceId: agentBridge.activeWorkspaceId,
+      agentWorkspace: agentBridge.workspaceRoot,
+    });
   };
 
   const upstreams = new Map<string, StdioUpstreamProxy>();
@@ -668,6 +680,9 @@ export async function startMcpGateway(
         activeWorkspaceId: agentBridge?.activeWorkspaceId ?? null,
         workspaces: agentBridge ? agentBridge.listWorkspaces() : [],
         maxConcurrentHeavy: agentBridge?.maxConcurrentHeavy ?? 2,
+        toolAnnotationMode: agentBridge?.toolAnnotationMode ?? "strict",
+        notifier: notifier.getConfig(),
+        lastNotification: notifier.lastResult,
         publicUrl: gatewayConfig.publicUrl ?? gatewayConfig.auth.publicUrl ?? null,
         authMode: auth.mode,
         passcode: auth.mode === "oauth" ? auth.oauthPasscode : null,
@@ -680,6 +695,42 @@ export async function startMcpGateway(
         activeTasks,
         queuedTasks,
       });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/agent/settings") {
+      if (!agentBridge) {
+        sendJson(res, 400, { ok: false, error: "Agent bridge is not mounted." });
+        return;
+      }
+      const mode = body.toolAnnotationMode === "trusted" ? "trusted" : "strict";
+      agentBridge.setToolAnnotationMode(mode);
+      persistGatewaySettingsToConfig({ toolAnnotationMode: mode });
+      recordAdmin(`toolAnnotationMode=${mode}`);
+      sendJson(res, 200, { ok: true, toolAnnotationMode: mode });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/notifier/update") {
+      const updated = notifier.updateConfig({
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+        ...(typeof body.webhookUrl === "string" ? { webhookUrl: body.webhookUrl.trim() } : {}),
+        ...(typeof body.webhookKind === "string"
+          ? { webhookKind: body.webhookKind as "generic" | "feishu" | "dingtalk" | "wecom" | "telegram" | "serverchan" }
+          : {}),
+        ...(typeof body.telegramChatId === "string" ? { telegramChatId: body.telegramChatId.trim() } : {}),
+        ...(typeof body.desktopToast === "boolean" ? { desktopToast: body.desktopToast } : {}),
+      });
+      persistGatewaySettingsToConfig({ notifier: updated });
+      recordAdmin(`notifier updated enabled=${Boolean(updated.enabled)} kind=${updated.webhookKind ?? "generic"}`);
+      sendJson(res, 200, { ok: true, notifier: updated });
+      return;
+    }
+
+    if (normalizedPath === "/_admin/notifier/test") {
+      const result = await notifier.sendTestNotification();
+      recordAdmin(`notifier test ok=${result.ok}`);
+      sendJson(res, 200, { ok: result.ok, result });
       return;
     }
 

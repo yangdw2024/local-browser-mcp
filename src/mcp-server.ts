@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "0.14.0";
+export const PACKAGE_VERSION = "0.15.0";
 
 const httpUrlSchema = z
   .string()
@@ -222,15 +222,16 @@ export function buildBrowserToolSpecs(
     {
       title: "DOM Snapshot",
       description:
-        "Capture a sanitized, compact numbered DOM snapshot of visible & interactive elements (with ref numbers and bounding boxes). Call this before browser_click or browser_type by ref.",
+        "Capture a sanitized, compact numbered DOM snapshot of visible & interactive elements (with ref numbers and bounding boxes). Pass diff=true on follow-up snapshots of the same page to return only added/changed elements and save ~75% tokens.",
       inputSchema: {
         tab_id: z.string().optional().describe("Target tab id from browser_tabs."),
+        diff: z.boolean().optional().describe("Return only elements added or changed since the previous snapshot on this tab (default: false)."),
       },
       annotations: READ_ONLY_WEB,
     },
     async (args) => {
       try {
-        const snap = await manager.snapshot(args.tab_id);
+        const snap = await manager.snapshot(args.tab_id, { diff: args.diff });
         return okJson(snap);
       } catch (err) {
         return errResult(err);

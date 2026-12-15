@@ -292,4 +292,7 @@ test('startServer enforces POST-only 405 and token auth with mock or real sideca
   assert.match(html, /id="auditDrawer"/);
   assert.match(html, /id="wsSelect"/);
   assert.match(html, /id="autostartToggleBtn"/);
+  assert.match(html, /id="trustModeBtn"/);
+  assert.match(html, /id="notifierDrawer"/);
+  assert.match(html, /id="adaptersList"/);
 });

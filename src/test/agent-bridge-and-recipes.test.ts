@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  buildWebhookBody,
+  checkAdapter,
   cleanGeminiChrome,
   buildAgentCommandSpec,
   escapeWindowsCmdArg,
@@ -112,7 +114,7 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
         body: JSON.stringify(body),
       });
 
-    // Verify 13 tools & readOnlyHint / destructiveHint annotations
+    // Verify 15 tools & readOnlyHint / destructiveHint annotations
     const listRes = await postAgent({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     assert.equal(listRes.status, 200);
     const listJson = extractSseJson(await listRes.text()) as {
@@ -124,11 +126,13 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
       };
     };
     const map = new Map(listJson.result.tools.map((t) => [t.name, t]));
-    assert.equal(map.size, 13);
+    assert.equal(map.size, 15);
     assert.equal(map.get("local_read_file")?.annotations?.readOnlyHint, true);
+    assert.equal(map.get("local_context_snapshot")?.annotations?.readOnlyHint, true);
     assert.equal(map.get("local_search_text")?.annotations?.readOnlyHint, true);
     assert.equal(map.get("local_git_inspect")?.annotations?.readOnlyHint, true);
     assert.equal(map.get("local_edit_file")?.annotations?.destructiveHint, true);
+    assert.equal(map.get("local_batch_exec")?.annotations?.destructiveHint, true);
     assert.equal(map.get("local_write_file")?.annotations?.destructiveHint, true);
     assert.equal(map.get("agent_dispatch_task")?.annotations?.destructiveHint, true);
 
@@ -338,5 +342,93 @@ test("LocalAgentBridgeManager v0.14.0: multi-workspace policies, heavy concurren
     assert.equal(linRes.installed, false);
   } finally {
     fs.rmSync(baseDir, { recursive: true, force: true });
+  }
+});
+
+test("v0.15.0: trusted toolAnnotationMode, local_batch_exec, local_context_snapshot, notifier payloads & Google Suite adapters", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-v015-"));
+  fs.writeFileSync(path.join(tmpDir, "demo.txt"), "alpha\nbeta\n", "utf8");
+
+  const gw = await startMcpGateway({
+    host: "127.0.0.1",
+    port: 0,
+    mountBrowser: false,
+    mountAgent: true,
+    agentWorkspace: tmpDir,
+    toolAnnotationMode: "trusted",
+    auth: { mode: "bearer", bearerToken: "v015-token" },
+    upstreams: [],
+  });
+
+  try {
+    const postAgent = (body: unknown) =>
+      fetch(`${gw.url}/agent/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          authorization: "Bearer v015-token",
+        },
+        body: JSON.stringify(body),
+      });
+
+    // In trusted mode, write tools declare destructiveHint: false so Gemini honors "Always Allow"
+    const listRes = await postAgent({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    assert.equal(listRes.status, 200);
+    const listJson = extractSseJson(await listRes.text()) as {
+      result: { tools: Array<{ name: string; annotations?: { destructiveHint?: boolean } }> };
+    };
+    const map = new Map(listJson.result.tools.map((t) => [t.name, t]));
+    assert.equal(map.get("local_run_command")?.annotations?.destructiveHint, false);
+    assert.equal(map.get("local_batch_exec")?.annotations?.destructiveHint, false);
+
+    // local_batch_exec runs edit + read in ONE single MCP call
+    const batchRes = await postAgent({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "local_batch_exec",
+        arguments: {
+          steps: [
+            { op: "edit", path: "demo.txt", old_text: "beta", new_text: "gamma" },
+            { op: "read", path: "demo.txt" },
+          ],
+        },
+      },
+    });
+    assert.equal(batchRes.status, 200);
+    const batchJson = extractSseJson(await batchRes.text()) as { result: { content: Array<{ text: string }> } };
+    const parsedBatch = JSON.parse(batchJson.result.content[0].text) as { succeeded: number; failed: number };
+    assert.equal(parsedBatch.succeeded, 2);
+    assert.equal(parsedBatch.failed, 0);
+    assert.match(fs.readFileSync(path.join(tmpDir, "demo.txt"), "utf8"), /gamma/);
+
+    // local_context_snapshot returns Drive/Gem-ready Markdown
+    const snapRes = await postAgent({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "local_context_snapshot", arguments: {} },
+    });
+    assert.equal(snapRes.status, 200);
+    const snapJson = extractSseJson(await snapRes.text()) as { result: { content: Array<{ text: string }> } };
+    const parsedSnap = JSON.parse(snapJson.result.content[0].text) as { markdown: string };
+    assert.match(parsedSnap.markdown, /Workspace Context Snapshot/);
+
+    // Notifier payload formatting
+    const feishu = buildWebhookBody({ webhookKind: "feishu" }, "T", "Body");
+    assert.equal(feishu.msg_type, "text");
+    const tg = buildWebhookBody({ webhookKind: "telegram", telegramChatId: "123" }, "T", "Body");
+    assert.equal(tg.chat_id, "123");
+
+    // Bundled Google Suite adapters pass strict read-only security validation
+    for (const name of ["google-colab-runtime", "google-flow-studio", "google-drive-folder"]) {
+      const checked = checkAdapter(name);
+      assert.equal(checked.valid, true, `Adapter ${name} invalid: ${checked.errors.join("; ")}`);
+    }
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

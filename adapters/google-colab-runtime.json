@@ -1,0 +1,19 @@
+{
+  "name": "google-colab-runtime",
+  "version": "1.0.0",
+  "description": "Read-only extraction of active Google Colab notebook title, runtime badge, and recent cell outputs.",
+  "domain": "colab.research.google.com",
+  "allowedHosts": ["colab.research.google.com"],
+  "readOnly": true,
+  "mode": "cdp-extract",
+  "urlTemplate": "https://colab.research.google.com/{{notebookPath}}",
+  "extract": {
+    "title": "title",
+    "docName": "#doc-name",
+    "runtimeStatus": "colab-connect-button",
+    "outputArea": ".output_area"
+  },
+  "sampleArgs": {
+    "notebookPath": ""
+  }
+}

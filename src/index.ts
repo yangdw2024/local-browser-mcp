@@ -70,6 +70,10 @@ export {
   uninstallAutostart,
 } from "./autostart.js";
 export {
+  TaskNotifier,
+  buildWebhookBody,
+} from "./notifier.js";
+export {
   CLIENT_DEFINITIONS,
   detectManagedClients,
   installForClient,

@@ -479,6 +479,16 @@ export function createSidecarHtml() {
 
       <div class="kv-row" style="margin-top:6px;">
         <div class="kv-main">
+          <div class="kv-title" data-i18n="trustModeTitle">Gemini 权限弹窗优化 (信任工作区模式)</div>
+          <div id="trustModeSub" class="kv-sub">开启后将工作区写/执行工具标记为非破坏性，配合 Gemini「始终允许」消除反复弹窗；本地路径与敏感文件沙盒仍 100% 生效</div>
+        </div>
+        <div class="row">
+          <button id="trustModeBtn" class="toggle-off" type="button" disabled>严格模式</button>
+        </div>
+      </div>
+
+      <div class="kv-row" style="margin-top:6px;">
+        <div class="kv-main">
           <div class="kv-title" data-i18n="autostartTitle">Windows / 系统开机常驻自启 (无黑框)</div>
           <div id="autostartSub" class="kv-sub">正在检测自启状态...</div>
         </div>
@@ -512,8 +522,19 @@ export function createSidecarHtml() {
         <select id="tunnelProvider" style="flex:1; min-width:140px;">
           <option value="tailscale">Tailscale Funnel (固定 *.ts.net · --bg 后台常驻)</option>
           <option value="cloudflared">Cloudflare Quick Tunnel (免域名 · --protocol http2)</option>
+          <option value="cloudflared-named">Cloudflare Named Tunnel (自有域名 · Token)</option>
         </select>
         <button id="verifyTunnelBtn" type="button" data-i18n="verifyTunnel">公网 OAuth 自检</button>
+      </div>
+      <div id="cfNamedRow" class="grid" style="margin-bottom:8px; display:none;">
+        <div class="field">
+          <label>Cloudflare Tunnel Token</label>
+          <input id="cfNamedToken" type="password" autocomplete="off" placeholder="eyJhIjoi...">
+        </div>
+        <div class="field">
+          <label>自有公网 HTTPS 域名</label>
+          <input id="cfNamedUrl" placeholder="https://mcp.yourdomain.com">
+        </div>
       </div>
 
       <div id="routeMatrix"></div>
@@ -541,6 +562,41 @@ export function createSidecarHtml() {
         <button id="cleanAllClientsBtn" class="danger sm" type="button" data-i18n="cleanAllClients">清空并吊销全部客户端</button>
       </div>
       <div id="sessionsList" class="muted">展开后自动加载...</div>
+    </details>
+
+    <details id="notifierDrawer" class="card">
+      <summary>
+        <span data-i18n="notifierTitle">长任务完成主动推送 (飞书 / 钉钉 / 企微 / Telegram / 桌面弹窗)</span>
+        <span id="notifierPill" class="pill muted">OFF</span>
+      </summary>
+      <div class="grid">
+        <div class="field">
+          <label>推送渠道</label>
+          <select id="notifKind">
+            <option value="feishu">飞书机器人 Webhook</option>
+            <option value="dingtalk">钉钉机器人 Webhook</option>
+            <option value="wecom">企业微信机器人 Webhook</option>
+            <option value="telegram">Telegram Bot API</option>
+            <option value="serverchan">Server酱 (ServerChan)</option>
+            <option value="generic">自定义 JSON Webhook</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>开关选项</label>
+          <div class="row" style="padding-top:4px;">
+            <label style="display:inline-flex;align-items:center;gap:4px;color:var(--lbm-fg);"><input id="notifEnabled" type="checkbox" style="width:auto;"> 启用推送</label>
+            <label style="display:inline-flex;align-items:center;gap:4px;color:var(--lbm-fg);"><input id="notifToast" type="checkbox" style="width:auto;"> 本机弹窗</label>
+          </div>
+        </div>
+        <div class="field full">
+          <label>Webhook URL (默认掩码保护)</label>
+          <input id="notifUrl" type="password" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/...">
+        </div>
+      </div>
+      <div class="row" style="margin-top:8px;">
+        <button id="saveNotifBtn" class="primary sm" type="button">保存推送配置</button>
+        <button id="testNotifBtn" class="sm" type="button">发送测试通知</button>
+      </div>
     </details>
 
     <details id="auditDrawer" class="card">
@@ -644,8 +700,15 @@ export function createSidecarHtml() {
     </div>
   </section>
 
-  <!-- TAB 4: Workflows -->
+  <!-- TAB 4: Workflows & Google Suite Adapters -->
   <section id="panel-workflows" class="panel">
+    <div class="card">
+      <div class="card-head">
+        <span>Google 全家桶 + 站点只读适配器 (Drive / Colab / Flow / 学术)</span>
+        <button id="refreshAdaptersBtn" class="sm" type="button">刷新</button>
+      </div>
+      <div id="adaptersList" class="muted">正在加载适配器...</div>
+    </div>
     <div class="wf-grid" id="wfList"></div>
   </section>
 </div>
@@ -781,6 +844,13 @@ export function createSidecarHtml() {
       zhDesc: '核验 Chrome/Edge 136+ 隔离配置、域名拦截策略及 codex/claude/dsh/agy/gemini 就绪状态',
       enDesc: 'Audit Chrome/Edge 136+ isolated profile, security policy, and local agent CLIs.',
       prompt: '请运行 local-browser-mcp doctor 并结合当前安全策略，帮我检查真实浏览器连接、隔离科研配置目录以及本机可调度的所有 Agent CLI 状态。'
+    },
+    {
+      zhTitle: '6. 一键生成 Google Drive / Gem 四文档同步快照 (零弹窗只读)',
+      enTitle: '6. Generate Google Drive / Gem 4-Doc Architecture Snapshot',
+      zhDesc: '调用只读 local_context_snapshot 提炼当前项目骨架、Git 进展与任务状态，直接同步至 Google Drive / Gemini Gem',
+      enDesc: 'Call read-only local_context_snapshot to sync local state into Google Drive Docs / Gem.',
+      prompt: '请调用 local_context_snapshot 获取当前工作区的只读架构与状态压缩快照，帮我整理成可直接更新到 Google Drive《03_状态压缩快照》的 15 行精炼摘要。'
     }
   ];
 
@@ -1144,6 +1214,29 @@ export function createSidecarHtml() {
       tStopBtn.disabled = true;
       tStopBtn.className = 'danger';
       tStopBtn.textContent = I18N[lang].stopTunnel;
+    }
+
+    // Trust Mode (toolAnnotationMode) & Notifier status sync
+    const tmBtn = $('trustModeBtn');
+    if (st.online && st.canAdminControl) {
+      const isTrusted = st.toolAnnotationMode === 'trusted';
+      tmBtn.disabled = false;
+      tmBtn.className = isTrusted ? 'toggle-on' : 'toggle-off';
+      tmBtn.textContent = isTrusted
+        ? (lang === 'zh' ? '信任模式 (免频繁弹窗)' : 'Trusted Mode ON')
+        : (lang === 'zh' ? '严格模式 (逐次弹窗)' : 'Strict Mode');
+    } else {
+      tmBtn.disabled = true;
+      tmBtn.className = 'toggle-off';
+    }
+    if (st.notifier) {
+      const np = $('notifierPill');
+      np.textContent = st.notifier.enabled ? ((st.notifier.webhookKind || 'ON').toUpperCase()) : 'OFF';
+      np.className = 'pill ' + (st.notifier.enabled ? 'ok' : 'muted');
+      if (!$('notifUrl').value && st.notifier.webhookUrl) $('notifUrl').value = st.notifier.webhookUrl;
+      if (st.notifier.webhookKind) $('notifKind').value = st.notifier.webhookKind;
+      $('notifEnabled').checked = Boolean(st.notifier.enabled);
+      $('notifToast').checked = Boolean(st.notifier.desktopToast);
     }
 
     // Multi-Workspace Hot Switcher
@@ -1677,6 +1770,8 @@ export function createSidecarHtml() {
       const res = await api('/api/tunnel/start', {
         provider: $('tunnelProvider').value,
         port,
+        tunnelToken: $('cfNamedToken').value.trim(),
+        publicUrl: $('cfNamedUrl').value.trim(),
       });
       if (res.publicUrl) {
         showToast((lang === 'zh' ? '公网隧道已就绪: ' : 'Tunnel ready: ') + res.publicUrl, 'ok');
@@ -1938,9 +2033,99 @@ export function createSidecarHtml() {
     }
   });
 
+  $('tunnelProvider').addEventListener('change', () => {
+    $('cfNamedRow').style.display = $('tunnelProvider').value === 'cloudflared-named' ? 'grid' : 'none';
+  });
+
+  $('trustModeBtn').addEventListener('click', async () => {
+    const btn = $('trustModeBtn');
+    const nextMode = (lastGatewayState && lastGatewayState.toolAnnotationMode === 'trusted') ? 'strict' : 'trusted';
+    btn.disabled = true;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/agent-settings', { port, toolAnnotationMode: nextMode });
+      showToast(
+        nextMode === 'trusted'
+          ? (lang === 'zh' ? '已开启信任模式：请在 Gemini 中刷新连接或新开对话即可大幅减少弹窗' : 'Trusted mode enabled')
+          : (lang === 'zh' ? '已切回严格确认模式' : 'Strict mode enabled'),
+        'ok'
+      );
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('saveNotifBtn').addEventListener('click', async () => {
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/notifier/update', {
+        port,
+        enabled: $('notifEnabled').checked,
+        webhookKind: $('notifKind').value,
+        webhookUrl: $('notifUrl').value.trim(),
+        desktopToast: $('notifToast').checked,
+      });
+      showToast(lang === 'zh' ? '推送配置已保存' : 'Notifier config saved', 'ok');
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  $('testNotifBtn').addEventListener('click', async () => {
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      const res = await api('/api/gateway/notifier/test', { port });
+      showToast(res.ok ? (lang === 'zh' ? '测试通知已发送' : 'Test notification sent') : ('Failed: ' + (res.result?.error || '')), res.ok ? 'ok' : 'warn');
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  async function refreshAdapters() {
+    const wrap = $('adaptersList');
+    try {
+      const res = await api('/api/adapters/list');
+      const items = res.adapters || [];
+      if (items.length === 0) {
+        wrap.textContent = lang === 'zh' ? '暂无站点适配器。' : 'No site adapters found.';
+        return;
+      }
+      wrap.innerHTML = '';
+      for (const a of items) {
+        const row = document.createElement('div');
+        row.className = 'kv-row';
+        const left = document.createElement('div');
+        left.className = 'kv-main';
+        const t = document.createElement('div');
+        t.className = 'kv-title';
+        t.textContent = a.name + ' (' + (a.spec?.domain || a.source || '') + ')';
+        const sub = document.createElement('div');
+        sub.className = 'kv-sub';
+        sub.textContent = a.spec?.description || a.filePath || '';
+        left.appendChild(t);
+        left.appendChild(sub);
+        const pill = document.createElement('span');
+        pill.className = 'pill ok';
+        pill.textContent = a.spec?.mode || 'read-only';
+        row.appendChild(left);
+        row.appendChild(pill);
+        wrap.appendChild(row);
+      }
+    } catch (err) {
+      wrap.textContent = err.message;
+    }
+  }
+
+  $('refreshAdaptersBtn').addEventListener('click', () => { void refreshAdapters(); });
+
   applyLang();
   void refreshAll();
   void refreshAutostart();
+  void refreshAdapters();
 })();
 </script>
 </body>

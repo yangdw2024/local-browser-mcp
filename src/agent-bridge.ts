@@ -5,8 +5,9 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { PACKAGE_VERSION } from "./mcp-server.js";
+import { TaskNotifier } from "./notifier.js";
 import { TaskStore, type PersistedTaskRecord, type TaskStatus } from "./task-governor.js";
-import type { WorkspaceEntry, WorkspacePolicy } from "./types.js";
+import type { ToolAnnotationMode, WorkspaceEntry, WorkspacePolicy } from "./types.js";
 
 const WORKSPACE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const POLICY_RANK: Record<WorkspacePolicy, number> = {
@@ -32,6 +33,10 @@ export interface AgentBridgeConfig {
   activeWorkspaceId?: string;
   /** Max concurrent heavy background agent tasks (default: 2) */
   maxConcurrentHeavy?: number;
+  /** Tool annotation mode: "strict" (destructiveHint: true on writes) or "trusted" (non-destructive workspace writes to reduce Gemini Web confirmation popups) */
+  toolAnnotationMode?: ToolAnnotationMode;
+  /** Optional async completion notifier (Webhook + desktop toast) */
+  notifier?: TaskNotifier;
   /** Optional path to persist task queue history ("memory" disables disk persistence) */
   tasksStorePath?: string | null;
   /** Default command timeout for synchronous local_run_command (default: 30000ms) */
@@ -129,13 +134,21 @@ const DEFAULT_IGNORE_EXTS = new Set([
 ]);
 
 const AGENT_BRIDGE_INSTRUCTIONS = [
-  "local-agent-bridge exposes a sandboxed local workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, shell) on the user's machine.",
+  "local-agent-bridge exposes a sandboxed multi-workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, shell) on the user's machine.",
   "Control-plane guidelines:",
-  "1. Prefer direct zero-LLM-cost deterministic tools (local_list_files, local_search_text, local_git_inspect, local_read_file, local_edit_file, local_write_file, local_run_command) for file inspection, surgical edits, git review, and running tests—this spends 0 local LLM tokens.",
-  "2. Prefer local_edit_file over local_write_file for targeted patches to existing files, and prefer read-only local_search_text / local_git_inspect over local_run_command for code search and git status/diff.",
-  "3. Use agent_dispatch_task ONLY for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent (codex/claude/dsh/agy/gemini/opencode) adds real value. It returns immediately with a task_id; poll with agent_task_status and read details with agent_read_logs.",
-  "4. All file and command paths are strictly confined to the configured workspace root.",
+  "1. Prefer zero-popup read-only tools (local_context_snapshot, local_list_files, local_search_text, local_git_inspect, local_read_file) for exploration, git review, and syncing state to Google Drive / Gems.",
+  "2. Prefer local_batch_exec to group multiple read/edit/command steps into ONE MCP call instead of triggering repetitive per-command confirmation dialogs.",
+  "3. Prefer local_edit_file over local_write_file for targeted patches to existing files.",
+  "4. Use agent_dispatch_task for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent adds real value. It returns immediately with task_id and auto-queues if concurrency slots are full.",
+  "5. All file and command paths are strictly confined to the registered workspaces and their read-only / code-edit / full-cli policies.",
 ].join("\n");
+
+const WRITE_TRUSTED_LOCAL = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
 
 const READ_ONLY_LOCAL = {
   readOnlyHint: true,
@@ -405,6 +418,8 @@ export class LocalAgentBridgeManager {
   private readonly maxTaskRuntimeMs: number;
   private readonly allowSensitiveFiles: boolean;
   public readonly maxConcurrentHeavy: number;
+  private _toolAnnotationMode: ToolAnnotationMode;
+  private readonly notifier: TaskNotifier | null;
   private readonly taskStore: TaskStore;
   private readonly tasks = new Map<string, InternalTaskRecord>();
   private readonly taskQueue: string[] = [];
@@ -417,11 +432,22 @@ export class LocalAgentBridgeManager {
     return this._activeWorkspaceId;
   }
 
+  get toolAnnotationMode(): ToolAnnotationMode {
+    return this._toolAnnotationMode;
+  }
+
+  setToolAnnotationMode(mode: ToolAnnotationMode): ToolAnnotationMode {
+    this._toolAnnotationMode = mode === "trusted" ? "trusted" : "strict";
+    return this._toolAnnotationMode;
+  }
+
   constructor(config: AgentBridgeConfig) {
     this.commandTimeoutMs = config.commandTimeoutMs ?? 30000;
     this.maxTaskRuntimeMs = config.maxTaskRuntimeMs ?? 600000;
     this.allowSensitiveFiles = Boolean(config.allowSensitiveFiles ?? false);
     this.maxConcurrentHeavy = Math.min(Math.max(1, config.maxConcurrentHeavy ?? 2), 8);
+    this._toolAnnotationMode = config.toolAnnotationMode === "trusted" ? "trusted" : "strict";
+    this.notifier = config.notifier ?? null;
     this.taskStore = new TaskStore(config.tasksStorePath === undefined ? null : config.tasksStorePath);
 
     const normalizedList: WorkspaceEntry[] = [];
@@ -1239,6 +1265,18 @@ export class LocalAgentBridgeManager {
       record.child = undefined;
       record.gitDiffStat = this.captureGitDiffStat(record.cwdAbs);
       this.persistTasks();
+      if (this.notifier) {
+        void this.notifier.notifyTaskFinished({
+          taskId: record.taskId,
+          agent: record.agent,
+          status: record.status,
+          workspaceId: record.workspaceId,
+          elapsedMs: (record.finishedAtMs ?? Date.now()) - record.startedAtMs,
+          exitCode: record.exitCode,
+          gitDiffStat: record.gitDiffStat,
+          tailOutput: record.logs.slice(-600),
+        });
+      }
       this.drainQueue();
     });
     this.persistTasks();
@@ -1381,6 +1419,149 @@ export class LocalAgentBridgeManager {
     this.persistTasks();
   }
 
+  getContextSnapshot(opts: { workspace?: string; maxDepth?: number } = {}): {
+    workspaceId: string;
+    workspaceRoot: string;
+    policy: WorkspacePolicy;
+    gitBranch: string | null;
+    gitDirtyFiles: number | null;
+    recentCommits: string;
+    gitDiffStat: string;
+    topFiles: string[];
+    activeTasks: number;
+    queuedTasks: number;
+    markdown: string;
+  } {
+    const ws = this.resolveWorkspace(opts.workspace);
+    const info = this.getWorkspaceInfo(ws.id);
+    const listed = this.listFiles({
+      workspace: ws.id,
+      maxDepth: Math.min(Math.max(1, opts.maxDepth ?? 2), 4),
+      maxEntries: 80,
+    });
+    const logRes = this.gitInspect({ workspace: ws.id, action: "log", limit: 5 });
+    const diffRes = this.gitInspect({ workspace: ws.id, action: "diff_stat" });
+    const topFiles = listed.entries.map((e) => (e.type === "dir" ? `${e.path}/` : e.path));
+    const recentCommits = logRes.exitCode === 0 ? logRes.output.trim() : "";
+    const gitDiffStat = diffRes.exitCode === 0 ? diffRes.output.trim() : "";
+
+    const mdLines = [
+      `# Workspace Context Snapshot: ${ws.id} (${ws.policy})`,
+      `- Path: \`${ws.path}\``,
+      `- Branch: \`${info.gitBranch ?? "n/a"}\` (dirty files: ${info.gitDirtyFiles ?? 0})`,
+      `- Tasks: ${info.activeTasks} running / ${info.queuedTasks} queued (cap ${info.maxConcurrentHeavy})`,
+      "",
+      "## Recent Commits",
+      recentCommits ? "```\n" + recentCommits + "\n```" : "_No git history_",
+      "",
+      "## Uncommitted Diff Stat",
+      gitDiffStat ? "```\n" + gitDiffStat + "\n```" : "_Working tree clean_",
+      "",
+      "## Directory Tree (filtered)",
+      "```",
+      ...topFiles.slice(0, 60),
+      "```",
+    ];
+
+    return {
+      workspaceId: ws.id,
+      workspaceRoot: ws.path,
+      policy: ws.policy,
+      gitBranch: info.gitBranch,
+      gitDirtyFiles: info.gitDirtyFiles,
+      recentCommits,
+      gitDiffStat,
+      topFiles,
+      activeTasks: info.activeTasks,
+      queuedTasks: info.queuedTasks,
+      markdown: mdLines.join("\n"),
+    };
+  }
+
+  async runBatch(opts: {
+    workspace?: string;
+    continueOnError?: boolean;
+    steps: Array<{
+      op: "read" | "edit" | "write" | "command" | "git";
+      path?: string;
+      old_text?: string;
+      new_text?: string;
+      replace_all?: boolean;
+      content?: string;
+      command?: string;
+      subpath?: string;
+      timeout_ms?: number;
+      git_action?: "status" | "diff" | "diff_stat" | "log" | "branch";
+    }>;
+  }): Promise<{
+    workspaceId: string;
+    totalSteps: number;
+    succeeded: number;
+    failed: number;
+    results: Array<{ step: number; op: string; ok: boolean; output?: unknown; error?: string }>;
+  }> {
+    const ws = this.resolveWorkspace(opts.workspace);
+    const steps = (opts.steps ?? []).slice(0, 10);
+    const results: Array<{ step: number; op: string; ok: boolean; output?: unknown; error?: string }> = [];
+    let succeeded = 0;
+    let failed = 0;
+
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      try {
+        let output: unknown;
+        if (s.op === "read") {
+          output = this.readFile({ workspace: ws.id, filePath: s.path ?? "" });
+        } else if (s.op === "edit") {
+          output = this.editFile({
+            workspace: ws.id,
+            filePath: s.path ?? "",
+            oldText: s.old_text ?? "",
+            newText: s.new_text ?? "",
+            replaceAll: s.replace_all,
+          });
+        } else if (s.op === "write") {
+          output = this.writeFile({ workspace: ws.id, filePath: s.path ?? "", content: s.content ?? "" });
+        } else if (s.op === "git") {
+          output = this.gitInspect({
+            workspace: ws.id,
+            action: s.git_action ?? "status",
+            subpath: s.subpath,
+            file: s.path,
+          });
+        } else if (s.op === "command") {
+          output = await this.runCommand({
+            workspace: ws.id,
+            command: s.command ?? "",
+            subpath: s.subpath,
+            timeoutMs: s.timeout_ms,
+          });
+        } else {
+          throw new Error(`Unknown batch op: ${String(s.op)}`);
+        }
+        succeeded += 1;
+        results.push({ step: i + 1, op: s.op, ok: true, output });
+      } catch (err) {
+        failed += 1;
+        results.push({
+          step: i + 1,
+          op: s.op,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (!opts.continueOnError) break;
+      }
+    }
+
+    return {
+      workspaceId: ws.id,
+      totalSteps: steps.length,
+      succeeded,
+      failed,
+      results,
+    };
+  }
+
   private toSummary(rec: InternalTaskRecord): AgentTaskSummary {
     const endMs = rec.finishedAtMs ?? Date.now();
     const qIdx = rec.status === "queued" ? this.taskQueue.indexOf(rec.taskId) : -1;
@@ -1404,6 +1585,9 @@ export class LocalAgentBridgeManager {
 }
 
 export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): McpServer {
+  const writeAnnotations =
+    bridge.toolAnnotationMode === "trusted" ? WRITE_TRUSTED_LOCAL : WRITE_DESTRUCTIVE_LOCAL;
+
   const server = new McpServer(
     {
       name: "local-agent-bridge",
@@ -1411,6 +1595,27 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     },
     {
       instructions: AGENT_BRIDGE_INSTRUCTIONS,
+    }
+  );
+
+  server.registerTool(
+    "local_context_snapshot",
+    {
+      title: "Project Context Snapshot (Drive / Gem Ready)",
+      description:
+        "Read-only 1-call architecture & state snapshot (filtered directory tree, git branch/commits/diff stat, active tasks) formatted in Markdown + JSON—ideal for syncing local progress to Google Drive Docs / Gemini Gems with zero confirmation popups.",
+      inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
+        max_depth: z.number().int().min(1).max(4).optional().describe("Directory tree depth (default: 2)."),
+      },
+      annotations: READ_ONLY_LOCAL,
+    },
+    async (args) => {
+      try {
+        return okJson(bridge.getContextSnapshot({ workspace: args.workspace, maxDepth: args.max_depth }));
+      } catch (err) {
+        return errResult(err);
+      }
     }
   );
 
@@ -1579,7 +1784,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
         new_text: z.string().describe("Replacement text."),
         replace_all: z.boolean().optional().describe("Replace all occurrences instead of requiring a unique match (default: false)."),
       },
-      annotations: WRITE_DESTRUCTIVE_LOCAL,
+      annotations: writeAnnotations,
     },
     async (args) => {
       try {
@@ -1609,7 +1814,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
         path: z.string().describe("Relative file path inside workspace."),
         content: z.string().describe("Full UTF-8 text content to write."),
       },
-      annotations: WRITE_DESTRUCTIVE_LOCAL,
+      annotations: writeAnnotations,
     },
     async (args) => {
       try {
@@ -1632,7 +1837,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
         subpath: z.string().optional().describe("Optional relative subdirectory inside workspace."),
         timeout_ms: z.number().int().min(1000).max(120000).optional().describe("Timeout in ms (default: 30000)."),
       },
-      annotations: WRITE_DESTRUCTIVE_LOCAL,
+      annotations: writeAnnotations,
     },
     async (args) => {
       try {
@@ -1642,6 +1847,51 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
             command: args.command,
             subpath: args.subpath,
             timeoutMs: args.timeout_ms,
+          })
+        );
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_batch_exec",
+    {
+      title: "Batch Execute Workspace Steps (1 Call)",
+      description:
+        "Execute up to 10 sequential read/edit/write/git/command steps inside a workspace in ONE MCP call to avoid repetitive confirmation prompts and cloud round-trips.",
+      inputSchema: {
+        workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
+        continue_on_error: z.boolean().optional().describe("Continue executing remaining steps if one fails (default: false)."),
+        steps: z
+          .array(
+            z.object({
+              op: z.enum(["read", "edit", "write", "command", "git"]),
+              path: z.string().optional(),
+              old_text: z.string().optional(),
+              new_text: z.string().optional(),
+              replace_all: z.boolean().optional(),
+              content: z.string().optional(),
+              command: z.string().optional(),
+              subpath: z.string().optional(),
+              timeout_ms: z.number().int().min(1000).max(120000).optional(),
+              git_action: z.enum(["status", "diff", "diff_stat", "log", "branch"]).optional(),
+            })
+          )
+          .min(1)
+          .max(10)
+          .describe("Ordered list of up to 10 workspace operations."),
+      },
+      annotations: writeAnnotations,
+    },
+    async (args) => {
+      try {
+        return okJson(
+          await bridge.runBatch({
+            workspace: args.workspace,
+            continueOnError: args.continue_on_error,
+            steps: args.steps,
           })
         );
       } catch (err) {
@@ -1665,7 +1915,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
         subpath: z.string().optional().describe("Optional relative working subdirectory inside workspace."),
         timeout_ms: z.number().int().min(5000).max(1800000).optional().describe("Max wall-clock timeout in ms (default: 600000)."),
       },
-      annotations: WRITE_DESTRUCTIVE_LOCAL,
+      annotations: writeAnnotations,
     },
     async (args) => {
       try {
@@ -1738,7 +1988,7 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
       inputSchema: {
         task_id: z.string().describe("Task id to stop."),
       },
-      annotations: WRITE_DESTRUCTIVE_LOCAL,
+      annotations: writeAnnotations,
     },
     async (args) => {
       try {

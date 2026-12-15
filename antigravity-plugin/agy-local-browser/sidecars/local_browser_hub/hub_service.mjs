@@ -11,11 +11,11 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '../..');
 const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
-export const SIDECAR_VERSION = '0.14.0';
+export const SIDECAR_VERSION = '0.15.0';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
 export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
-export const SUPPORTED_TUNNELS = ['cloudflared', 'tailscale'];
+export const SUPPORTED_TUNNELS = ['cloudflared', 'cloudflared-named', 'tailscale'];
 export const PASSCODE_RE = /^[A-Za-z0-9._-]{6,64}$/;
 
 const MAX_LOG_CHARS = 16 * 1024;
@@ -719,6 +719,8 @@ export function createHubService({
         activeTasks: adminStatus?.activeTasks ?? 0,
         queuedTasks: adminStatus?.queuedTasks ?? 0,
         maxConcurrentHeavy: adminStatus?.maxConcurrentHeavy ?? 2,
+        toolAnnotationMode: adminStatus?.toolAnnotationMode ?? 'strict',
+        notifier: adminStatus?.notifier ?? { enabled: false, webhookKind: 'feishu', desktopToast: false },
         activeWorkspaceId: adminStatus?.activeWorkspaceId ?? null,
         workspaces: Array.isArray(adminStatus?.workspaces) ? adminStatus.workspaces : [],
         routes: adminStatus?.routes ?? null,
@@ -900,12 +902,19 @@ export function createHubService({
         };
       }
 
-      // Cloudflare Quick Tunnel (managed foreground child process)
+      // Cloudflare Quick Tunnel or Named Tunnel (managed foreground child process)
       if (tunnelProc) {
         await stopTunnel({ port });
       }
 
-      const args = ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`];
+      const namedToken = String(data.tunnelToken || '').trim();
+      const namedPublicUrl = data.publicUrl ? validateHttpUrl(data.publicUrl, { requireHttps: true }) : null;
+      if (provider === 'cloudflared-named' && !namedToken) {
+        throw new Error('Cloudflare Named Tunnel requires a tunnel token.');
+      }
+      const args = provider === 'cloudflared-named'
+        ? ['tunnel', '--no-autoupdate', 'run', '--token', namedToken]
+        : ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`];
       const child = spawnImpl('cloudflared', args, {
         env: cleanEnv,
         windowsHide: true,
@@ -919,7 +928,7 @@ export function createHubService({
         provider,
         port,
         httpsPort: 443,
-        publicUrl: null,
+        publicUrl: provider === 'cloudflared-named' ? namedPublicUrl : null,
         startedAt: new Date().toISOString(),
         logs: '',
       };
@@ -1133,6 +1142,51 @@ export function createHubService({
           throw new Error(raw || err.message);
         }
         throw err;
+      }
+    },
+
+    async updateAgentSettings(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const mode = data.toolAnnotationMode === 'trusted' ? 'trusted' : 'strict';
+      const res = await callGatewayAdmin(port, '/_admin/agent/settings', { toolAnnotationMode: mode });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable');
+      }
+      return res;
+    },
+
+    async updateNotifier(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/notifier/update', {
+        enabled: Boolean(data.enabled),
+        webhookKind: data.webhookKind,
+        webhookUrl: data.webhookUrl,
+        telegramChatId: data.telegramChatId,
+        desktopToast: Boolean(data.desktopToast),
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable');
+      }
+      return res;
+    },
+
+    async testNotifier(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/notifier/test', {}, 10000);
+      if (!res) {
+        throw new Error('Gateway admin control unavailable');
+      }
+      return res;
+    },
+
+    async listAdapters() {
+      const res = await runCli(['adapter', 'list', '--json'], 10000);
+      const raw = (res.stdout || '').trim();
+      try {
+        const parsed = JSON.parse(raw);
+        return { ok: true, adapters: parsed.data?.adapters || parsed.adapters || [] };
+      } catch {
+        return { ok: true, adapters: [] };
       }
     },
 

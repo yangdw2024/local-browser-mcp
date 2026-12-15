@@ -1,0 +1,18 @@
+{
+  "name": "google-drive-folder",
+  "version": "1.0.0",
+  "description": "Read-only extraction of Google Drive folder heading and visible document list.",
+  "domain": "drive.google.com",
+  "allowedHosts": ["drive.google.com"],
+  "readOnly": true,
+  "mode": "cdp-extract",
+  "urlTemplate": "https://drive.google.com/drive/{{folderPath}}",
+  "extract": {
+    "title": "title",
+    "heading": "h1",
+    "mainGrid": "[role='main']"
+  },
+  "sampleArgs": {
+    "folderPath": "my-drive"
+  }
+}
