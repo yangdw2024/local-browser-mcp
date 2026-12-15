@@ -110,7 +110,7 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
         body: JSON.stringify(body),
       });
 
-    // Verify 10 tools & readOnlyHint / destructiveHint annotations
+    // Verify 13 tools & readOnlyHint / destructiveHint annotations
     const listRes = await postAgent({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     assert.equal(listRes.status, 200);
     const listJson = extractSseJson(await listRes.text()) as {
@@ -122,8 +122,11 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
       };
     };
     const map = new Map(listJson.result.tools.map((t) => [t.name, t]));
-    assert.equal(map.size, 10);
+    assert.equal(map.size, 13);
     assert.equal(map.get("local_read_file")?.annotations?.readOnlyHint, true);
+    assert.equal(map.get("local_search_text")?.annotations?.readOnlyHint, true);
+    assert.equal(map.get("local_git_inspect")?.annotations?.readOnlyHint, true);
+    assert.equal(map.get("local_edit_file")?.annotations?.destructiveHint, true);
     assert.equal(map.get("local_write_file")?.annotations?.destructiveHint, true);
     assert.equal(map.get("agent_dispatch_task")?.annotations?.destructiveHint, true);
 
@@ -199,4 +202,55 @@ test("buildAgentCommandSpec pipes codex/claude/dsh prompts via stdin, configures
     escapeWindowsCmdArg('Create a tool with >=6 tests & %TEMP% "ok"\nline2'),
     '"Create a tool with >=6 tests & %%TEMP%% \\"ok\\" line2"'
   );
+});
+
+test("LocalAgentBridgeManager v0.13.0: local_edit_file, local_search_text, local_git_inspect, ignore filters & .git/hooks guard", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-agent-v013-"));
+  try {
+    fs.writeFileSync(path.join(tmpDir, ".gitignore"), "ignored_dir/\n*.tmp.log\n", "utf8");
+    fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "build_target"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "ignored_dir"), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, ".git", "hooks"), { recursive: true });
+
+    fs.writeFileSync(path.join(tmpDir, "src", "app.ts"), "export const answer = 41;\nexport const tag = 'alpha';\n", "utf8");
+    fs.writeFileSync(path.join(tmpDir, "build_target", "junk.o"), "bin", "utf8");
+    fs.writeFileSync(path.join(tmpDir, "ignored_dir", "skip.txt"), "skip", "utf8");
+    fs.writeFileSync(path.join(tmpDir, "Gau-1234.rwf"), "huge-scratch", "utf8");
+
+    const bridge = new LocalAgentBridgeManager({ workspaceRoot: tmpDir });
+
+    // listFiles skips build_target, ignored_dir, and *.rwf by default
+    const listed = bridge.listFiles();
+    const paths = listed.entries.map((e) => e.path);
+    assert.ok(paths.includes("src/app.ts"));
+    assert.ok(!paths.some((p) => p.includes("build_target")));
+    assert.ok(!paths.some((p) => p.includes("ignored_dir")));
+    assert.ok(!paths.some((p) => p.endsWith(".rwf")));
+
+    // Sensitive path guard blocks .git/hooks/* and .npmrc
+    assert.throws(() => bridge.writeFile({ filePath: ".git/hooks/pre-commit", content: "#!/bin/sh\necho pwn" }), /Access denied/i);
+    assert.throws(() => bridge.writeFile({ filePath: ".npmrc", content: "//registry/:_authToken=secret" }), /Access denied/i);
+
+    // editFile performs unique replacement and returns diffPreview
+    const edited = bridge.editFile({
+      filePath: "src/app.ts",
+      oldText: "export const answer = 41;",
+      newText: "export const answer = 42;",
+    });
+    assert.equal(edited.replacements, 1);
+    assert.match(edited.diffPreview, /- export const answer = 41;/);
+    assert.match(edited.diffPreview, /\+ export const answer = 42;/);
+
+    // searchText finds updated value without matching ignored/scratch files
+    const found = bridge.searchText({ query: "answer = 42" });
+    assert.equal(found.matches.length, 1);
+    assert.equal(found.matches[0].path, "src/app.ts");
+    assert.equal(found.matches[0].line, 1);
+
+    // gitInspect rejects unknown actions cleanly
+    assert.throws(() => bridge.gitInspect({ action: "push" as never }), /Unsupported git inspect action/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

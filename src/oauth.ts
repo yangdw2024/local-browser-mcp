@@ -71,6 +71,7 @@ interface RegisteredClient {
   redirectUris: string[];
   tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
   createdAt: number;
+  lastUsedAt?: number;
 }
 
 interface PendingAuthForm {
@@ -97,6 +98,37 @@ interface TokenRecord {
   clientId: string;
   scope: string;
   expiresAt: number;
+  issuedAt?: number;
+}
+
+export interface IssuedTokenResponse {
+  access_token: string;
+  token_type: "Bearer";
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+}
+
+interface RotatedRefreshRecord {
+  clientId: string;
+  issuedResponse: IssuedTokenResponse;
+  graceUntil: number;
+}
+
+interface ConsentFailureRecord {
+  count: number;
+  lockedUntil: number;
+}
+
+export interface OAuthSessionSummary {
+  clientId: string;
+  clientName: string;
+  createdAt: number;
+  lastUsedAt: number;
+  hasActiveAccessToken: boolean;
+  hasActiveRefreshToken: boolean;
+  accessExpiresAt?: number;
+  refreshExpiresAt?: number;
 }
 
 interface JwksCacheEntry {
@@ -218,6 +250,84 @@ export function getDefaultOAuthStatePath(): string {
   return path.join(os.homedir(), ".local-browser-mcp", "oauth-state.json");
 }
 
+export function getDefaultOAuthSecretPath(): string {
+  return path.join(os.homedir(), ".local-browser-mcp", "gateway-secret.json");
+}
+
+export function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
+  fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") {
+        break;
+      }
+      // Brief synchronous backoff for Windows AV/indexer transient locks
+      const until = Date.now() + 20 * (attempt + 1);
+      while (Date.now() < until) {
+        // spin briefly
+      }
+    }
+  }
+  try {
+    fs.copyFileSync(tmp, filePath);
+    try {
+      fs.chmodSync(filePath, mode);
+    } catch {
+      // ignore chmod on Windows
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup
+    }
+  } catch {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup
+    }
+    throw lastErr;
+  }
+}
+
+interface PersistedSecretFile {
+  version: 1;
+  oauthPasscode: string;
+  updatedAt: string;
+}
+
+export function loadPersistedPasscode(secretPath: string = getDefaultOAuthSecretPath()): string | null {
+  if (!secretPath || !fs.existsSync(secretPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(secretPath, "utf8")) as Partial<PersistedSecretFile>;
+    if (typeof parsed.oauthPasscode === "string" && parsed.oauthPasscode.trim().length >= 6) {
+      return parsed.oauthPasscode.trim();
+    }
+  } catch {
+    // ignore corrupt secret file
+  }
+  return null;
+}
+
+export function savePersistedPasscode(passcode: string, secretPath: string = getDefaultOAuthSecretPath()): void {
+  if (!secretPath) return;
+  const payload: PersistedSecretFile = {
+    version: 1,
+    oauthPasscode: passcode,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileAtomicSync(secretPath, JSON.stringify(payload, null, 2) + "\n", 0o600);
+}
+
 interface PersistedOAuthState {
   version: 1;
   clients: RegisteredClient[];
@@ -225,22 +335,39 @@ interface PersistedOAuthState {
   refreshTokens: TokenRecord[];
 }
 
+const DEFAULT_ACCESS_TOKEN_TTL_SEC = 12 * 3600; // 12h (server-checked opaque token, instantly revocable)
+const DEFAULT_REFRESH_TOKEN_TTL_SEC = 90 * 24 * 3600; // 90d sliding window
+const DEFAULT_REFRESH_GRACE_SEC = 120; // 120s idempotent retry grace window
+const DEFAULT_MAX_CONSENT_FAILURES = 5;
+const DEFAULT_LOCKOUT_WINDOW_SEC = 15 * 60; // 15m
+
 export class HttpAuthController {
   public readonly mode: HttpAuthConfig["mode"];
-  public readonly oauthPasscode: string;
+  private _oauthPasscode: string;
   public readonly bearerToken: string;
   public readonly statePath: string | null;
+  public readonly secretPath: string | null;
+  public readonly accessTokenTtlSec: number;
+  public readonly refreshTokenTtlSec: number;
+  public readonly refreshGraceSec: number;
+  public readonly maxConsentFailures: number;
+  public readonly lockoutWindowSec: number;
   private readonly allowedRedirectPrefixes: string[];
   private readonly clients = new Map<string, RegisteredClient>();
   private readonly pendingForms = new Map<string, PendingAuthForm>();
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
   private readonly accessTokens = new Map<string, TokenRecord>();
   private readonly refreshTokens = new Map<string, TokenRecord>();
+  private readonly rotatedRefreshTokens = new Map<string, RotatedRefreshRecord>();
+  private readonly consentFailures = new Map<string, ConsentFailureRecord>();
   private readonly jwksCache = new Map<string, JwksCacheEntry>();
+
+  get oauthPasscode(): string {
+    return this._oauthPasscode;
+  }
 
   constructor(private readonly config: HttpAuthConfig) {
     this.mode = config.mode;
-    this.oauthPasscode = config.oauthPasscode || crypto.randomBytes(12).toString("base64url");
     this.bearerToken = config.bearerToken || crypto.randomBytes(24).toString("base64url");
     this.statePath =
       config.mode === "oauth"
@@ -248,6 +375,40 @@ export class HttpAuthController {
           ? null
           : config.oauthStatePath || getDefaultOAuthStatePath()
         : null;
+    this.secretPath =
+      config.mode === "oauth"
+        ? config.oauthSecretPath === "memory" || config.oauthStatePath === "memory"
+          ? null
+          : config.oauthSecretPath || getDefaultOAuthSecretPath()
+        : null;
+
+    this.accessTokenTtlSec = Math.min(Math.max(300, config.accessTokenTtlSec ?? DEFAULT_ACCESS_TOKEN_TTL_SEC), 86400);
+    this.refreshTokenTtlSec = Math.min(
+      Math.max(3600, config.refreshTokenTtlSec ?? DEFAULT_REFRESH_TOKEN_TTL_SEC),
+      365 * 24 * 3600
+    );
+    this.refreshGraceSec = Math.min(Math.max(0, config.refreshGraceSec ?? DEFAULT_REFRESH_GRACE_SEC), 600);
+    this.maxConsentFailures = Math.min(Math.max(1, config.maxConsentFailures ?? DEFAULT_MAX_CONSENT_FAILURES), 50);
+    this.lockoutWindowSec = Math.min(Math.max(10, config.lockoutWindowSec ?? DEFAULT_LOCKOUT_WINDOW_SEC), 86400);
+
+    if (config.oauthPasscode && config.oauthPasscode.trim()) {
+      this._oauthPasscode = config.oauthPasscode.trim();
+    } else if (this.secretPath) {
+      const persisted = loadPersistedPasscode(this.secretPath);
+      if (persisted) {
+        this._oauthPasscode = persisted;
+      } else {
+        this._oauthPasscode = crypto.randomBytes(12).toString("base64url");
+        try {
+          savePersistedPasscode(this._oauthPasscode, this.secretPath);
+        } catch {
+          // best effort
+        }
+      }
+    } else {
+      this._oauthPasscode = crypto.randomBytes(12).toString("base64url");
+    }
+
     this.allowedRedirectPrefixes = [
       ...DEFAULT_ALLOWED_REDIRECT_PREFIXES,
       ...(config.allowedRedirectPrefixes ?? []),
@@ -255,6 +416,7 @@ export class HttpAuthController {
 
     if (this.statePath) {
       this.loadPersistedState();
+      this.pruneStaleClients();
     }
 
     // Pre-register optional manual OAuth client (for Gemini "Additional settings -> Show more")
@@ -265,7 +427,7 @@ export class HttpAuthController {
         clientName: "Manual OAuth Client",
         redirectUris: [...this.allowedRedirectPrefixes],
         tokenEndpointAuthMethod: config.oauthClientSecret ? "client_secret_post" : "none",
-        createdAt: Date.now(),
+        createdAt: Math.floor(Date.now() / 1000),
       });
     }
   }
@@ -592,11 +754,78 @@ export class HttpAuthController {
       return;
     }
 
-    const supplied = body.passcode ?? "";
-    if (!timingSafeStringEqual(supplied, this.oauthPasscode)) {
-      sendJson(res, 403, { error: "access_denied", error_description: "Invalid local passcode." });
+    const lockoutKey = `${pending.clientId}:${req.socket?.remoteAddress ?? "unknown"}`;
+    const failureRec = this.consentFailures.get(lockoutKey);
+    const now = Date.now();
+    const wantsHtml =
+      typeof req.headers.accept === "string" &&
+      req.headers.accept.includes("text/html") &&
+      !req.headers.accept.includes("application/json");
+
+    if (failureRec && failureRec.lockedUntil > now) {
+      const retryAfterSec = Math.max(1, Math.ceil((failureRec.lockedUntil - now) / 1000));
+      if (wantsHtml) {
+        const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Locked</title><style>body{margin:0;font-family:sans-serif;background:#0f172a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}.card{max-width:420px;background:#1e293b;border:1px solid #f87171;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:18px;color:#f87171}p{color:#cbd5e1;font-size:13.5px;line-height:1.5}</style></head><body><div class="card"><h1>Too Many Invalid Attempts</h1><p>Authorization is temporarily locked for ${retryAfterSec}s due to repeated invalid passcodes. Check the current passcode in your local Sidecar panel and try again later.</p></div></body></html>`;
+        res.writeHead(429, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "retry-after": String(retryAfterSec),
+        });
+        res.end(html);
+      } else {
+        sendJson(
+          res,
+          429,
+          {
+            error: "temporarily_locked",
+            error_description: `Too many invalid passcode attempts. Retry after ${retryAfterSec}s.`,
+            retry_after: retryAfterSec,
+          },
+          { "Retry-After": String(retryAfterSec) }
+        );
+      }
       return;
     }
+
+    const supplied = body.passcode ?? "";
+    if (!timingSafeStringEqual(supplied, this._oauthPasscode)) {
+      const nextCount = (failureRec && failureRec.lockedUntil <= now ? failureRec.count : 0) + 1;
+      const locked = nextCount >= this.maxConsentFailures;
+      this.consentFailures.set(lockoutKey, {
+        count: locked ? 0 : nextCount,
+        lockedUntil: locked ? now + this.lockoutWindowSec * 1000 : 0,
+      });
+      if (locked) {
+        sendJson(
+          res,
+          429,
+          {
+            error: "temporarily_locked",
+            error_description: `Too many invalid passcode attempts. Locked for ${this.lockoutWindowSec}s.`,
+            retry_after: this.lockoutWindowSec,
+          },
+          { "Retry-After": String(this.lockoutWindowSec) }
+        );
+        return;
+      }
+      const remaining = this.maxConsentFailures - nextCount;
+      if (wantsHtml) {
+        const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Invalid Passcode</title><style>body{margin:0;font-family:sans-serif;background:#0f172a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}.card{max-width:420px;background:#1e293b;border:1px solid #fbbf24;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:18px;color:#fbbf24}p{color:#cbd5e1;font-size:13.5px;line-height:1.5}a{color:#38bdf8}</style></head><body><div class="card"><h1>Invalid Local Passcode</h1><p>The passcode did not match (${remaining} attempt(s) remaining before temporary lockout). Please go back and paste the exact passcode from your local Sidecar panel.</p></div></body></html>`;
+        res.writeHead(403, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(html);
+      } else {
+        sendJson(res, 403, {
+          error: "access_denied",
+          error_description: `Invalid local passcode (${remaining} attempt(s) remaining).`,
+        });
+      }
+      return;
+    }
+
+    this.consentFailures.delete(lockoutKey);
 
     this.pendingForms.delete(formToken);
     const code = crypto.randomBytes(24).toString("base64url");
@@ -670,15 +899,32 @@ export class HttpAuthController {
 
     if (grantType === "refresh_token") {
       const refresh = body.refresh_token ?? "";
+      const now = Date.now();
+      // Idempotent grace-window replay: if a concurrent retry/multi-device refresh submits
+      // the immediately-prior refresh_token within refreshGraceSec, return the same newly-issued pair
+      // instead of invalidating the user's long-lived Gemini session.
+      const rotated = this.rotatedRefreshTokens.get(refresh);
+      if (rotated && rotated.clientId === clientId && rotated.graceUntil >= now) {
+        sendJson(res, 200, rotated.issuedResponse);
+        return;
+      }
+
       const record = this.refreshTokens.get(refresh);
-      if (!record || record.expiresAt < Date.now() || record.clientId !== clientId) {
+      if (!record || record.expiresAt < now || record.clientId !== clientId) {
         this.refreshTokens.delete(refresh);
         sendJson(res, 400, { error: "invalid_grant", error_description: "Invalid or expired refresh_token." });
         return;
       }
-      // Rotate refresh token
+      // Rotate refresh token with grace-window cache
       this.refreshTokens.delete(refresh);
       const issued = this.issueTokens(clientId, record.scope);
+      if (this.refreshGraceSec > 0) {
+        this.rotatedRefreshTokens.set(refresh, {
+          clientId,
+          issuedResponse: issued,
+          graceUntil: now + this.refreshGraceSec * 1000,
+        });
+      }
       sendJson(res, 200, issued);
       return;
     }
@@ -699,23 +945,30 @@ export class HttpAuthController {
     res.end();
   }
 
-  private issueTokens(clientId: string, scope: string) {
+  private issueTokens(clientId: string, scope: string): IssuedTokenResponse {
     const accessToken = `lbm_at_${crypto.randomBytes(28).toString("base64url")}`;
     const refreshToken = `lbm_rt_${crypto.randomBytes(28).toString("base64url")}`;
-    const expiresIn = 3600;
+    const expiresIn = this.accessTokenTtlSec;
     const now = Date.now();
+
+    const client = this.clients.get(clientId);
+    if (client) {
+      client.lastUsedAt = Math.floor(now / 1000);
+    }
 
     this.accessTokens.set(accessToken, {
       token: accessToken,
       clientId,
       scope,
+      issuedAt: now,
       expiresAt: now + expiresIn * 1000,
     });
     this.refreshTokens.set(refreshToken, {
       token: refreshToken,
       clientId,
       scope,
-      expiresAt: now + 30 * 24 * 3600 * 1000,
+      issuedAt: now,
+      expiresAt: now + this.refreshTokenTtlSec * 1000,
     });
     this.persistState();
 
@@ -726,6 +979,134 @@ export class HttpAuthController {
       refresh_token: refreshToken,
       scope,
     };
+  }
+
+  listSessions(): OAuthSessionSummary[] {
+    this.gcExpired();
+    const now = Date.now();
+    const out: OAuthSessionSummary[] = [];
+    for (const c of this.clients.values()) {
+      let accessExpiresAt: number | undefined;
+      let refreshExpiresAt: number | undefined;
+      for (const at of this.accessTokens.values()) {
+        if (at.clientId === c.clientId && at.expiresAt > now) {
+          accessExpiresAt = Math.max(accessExpiresAt ?? 0, at.expiresAt);
+        }
+      }
+      for (const rt of this.refreshTokens.values()) {
+        if (rt.clientId === c.clientId && rt.expiresAt > now) {
+          refreshExpiresAt = Math.max(refreshExpiresAt ?? 0, rt.expiresAt);
+        }
+      }
+      out.push({
+        clientId: c.clientId,
+        clientName: c.clientName,
+        createdAt: c.createdAt,
+        lastUsedAt: c.lastUsedAt ?? c.createdAt,
+        hasActiveAccessToken: Boolean(accessExpiresAt),
+        hasActiveRefreshToken: Boolean(refreshExpiresAt),
+        ...(accessExpiresAt ? { accessExpiresAt } : {}),
+        ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+      });
+    }
+    return out.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  }
+
+  revokeClient(clientId: string): { removedClient: boolean; revokedAccessTokens: number; revokedRefreshTokens: number } {
+    let revokedAccessTokens = 0;
+    let revokedRefreshTokens = 0;
+    for (const [k, v] of this.accessTokens) {
+      if (v.clientId === clientId) {
+        this.accessTokens.delete(k);
+        revokedAccessTokens += 1;
+      }
+    }
+    for (const [k, v] of this.refreshTokens) {
+      if (v.clientId === clientId) {
+        this.refreshTokens.delete(k);
+        revokedRefreshTokens += 1;
+      }
+    }
+    for (const [k, v] of this.rotatedRefreshTokens) {
+      if (v.clientId === clientId) {
+        this.rotatedRefreshTokens.delete(k);
+      }
+    }
+    const removedClient = this.clients.delete(clientId);
+    this.persistState();
+    return { removedClient, revokedAccessTokens, revokedRefreshTokens };
+  }
+
+  revokeAllSessions(opts: { clearClients?: boolean } = {}): {
+    revokedAccessTokens: number;
+    revokedRefreshTokens: number;
+    revokedClients: number;
+  } {
+    const revokedAccessTokens = this.accessTokens.size;
+    const revokedRefreshTokens = this.refreshTokens.size;
+    this.accessTokens.clear();
+    this.refreshTokens.clear();
+    this.rotatedRefreshTokens.clear();
+    this.authCodes.clear();
+    this.pendingForms.clear();
+    let revokedClients = 0;
+    if (opts.clearClients) {
+      for (const id of [...this.clients.keys()]) {
+        if (this.config.oauthClientId && id === this.config.oauthClientId) continue;
+        this.clients.delete(id);
+        revokedClients += 1;
+      }
+    }
+    this.persistState();
+    return { revokedAccessTokens, revokedRefreshTokens, revokedClients };
+  }
+
+  rotatePasscode(
+    newPasscode?: string,
+    opts: { revokeExisting?: boolean; clearClients?: boolean } = {}
+  ): {
+    passcode: string;
+    revoked: { revokedAccessTokens: number; revokedRefreshTokens: number; revokedClients: number };
+  } {
+    const clean = (newPasscode ?? "").trim();
+    const next = clean.length >= 6 ? clean : crypto.randomBytes(12).toString("base64url");
+    this._oauthPasscode = next;
+    this.consentFailures.clear();
+    if (this.secretPath) {
+      try {
+        savePersistedPasscode(next, this.secretPath);
+      } catch {
+        // best effort
+      }
+    }
+    const revoked = opts.revokeExisting
+      ? this.revokeAllSessions({ clearClients: opts.clearClients })
+      : { revokedAccessTokens: 0, revokedRefreshTokens: 0, revokedClients: 0 };
+    return { passcode: next, revoked };
+  }
+
+  pruneStaleClients(maxIdleDays = 30): number {
+    this.gcExpired();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cutoffSec = nowSec - maxIdleDays * 86400;
+    const activeClientIds = new Set<string>();
+    for (const t of this.accessTokens.values()) activeClientIds.add(t.clientId);
+    for (const t of this.refreshTokens.values()) activeClientIds.add(t.clientId);
+
+    let removed = 0;
+    for (const [id, c] of this.clients) {
+      if (this.config.oauthClientId && id === this.config.oauthClientId) continue;
+      if (activeClientIds.has(id)) continue;
+      const last = c.lastUsedAt ?? c.createdAt;
+      if (last < cutoffSec) {
+        this.clients.delete(id);
+        removed += 1;
+      }
+    }
+    if (removed > 0) {
+      this.persistState();
+    }
+    return removed;
   }
 
   async verifyRequest(req: http.IncomingMessage): Promise<AuthVerificationResult> {
@@ -907,11 +1288,7 @@ export class HttpAuthController {
         accessTokens: [...this.accessTokens.values()],
         refreshTokens: [...this.refreshTokens.values()],
       };
-      const dir = path.dirname(this.statePath);
-      fs.mkdirSync(dir, { recursive: true });
-      const tmp = `${this.statePath}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
-      fs.renameSync(tmp, this.statePath);
+      writeFileAtomicSync(this.statePath, JSON.stringify(payload, null, 2), 0o600);
     } catch {
       // Best-effort persistence
     }
@@ -930,6 +1307,12 @@ export class HttpAuthController {
     }
     for (const [k, v] of this.refreshTokens) {
       if (v.expiresAt < now) this.refreshTokens.delete(k);
+    }
+    for (const [k, v] of this.rotatedRefreshTokens) {
+      if (v.graceUntil < now) this.rotatedRefreshTokens.delete(k);
+    }
+    for (const [k, v] of this.consentFailures) {
+      if (v.lockedUntil > 0 && v.lockedUntil < now) this.consentFailures.delete(k);
     }
   }
 }

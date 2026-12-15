@@ -41,13 +41,25 @@ export {
   computePkceS256,
   isRedirectUriAllowed,
   isLoopbackAddress,
+  getDefaultOAuthStatePath,
+  getDefaultOAuthSecretPath,
+  loadPersistedPasscode,
+  savePersistedPasscode,
+  writeFileAtomicSync,
 } from "./oauth.js";
 export {
   startMcpGateway,
   getDefaultGatewayConfigPath,
+  getDefaultGatewayPidPath,
+  readGatewayPidRecord,
   initSampleGatewayConfig,
   loadGatewayConfig,
 } from "./gateway.js";
+export {
+  AuditLedger,
+  getDefaultAuditLogPath,
+  extractRpcAuditMeta,
+} from "./audit-log.js";
 export {
   CLIENT_DEFINITIONS,
   detectManagedClients,

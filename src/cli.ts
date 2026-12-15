@@ -1069,6 +1069,7 @@ async function main(): Promise<void> {
         publicUrl: auth.publicUrl,
         mountBrowser: fileCfg.mountBrowser ?? true,
         mountAgent: flags["enable-agent"] === true ? true : Boolean(fileCfg.mountAgent),
+        legacyRootAlias: Boolean(fileCfg.legacyRootAlias),
         agentWorkspace:
           typeof flags.workspace === "string"
             ? flags.workspace

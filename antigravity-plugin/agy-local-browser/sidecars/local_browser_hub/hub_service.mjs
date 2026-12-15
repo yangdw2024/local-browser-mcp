@@ -11,6 +11,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '../..');
 const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
+export const SIDECAR_VERSION = '0.13.0';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
 export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
@@ -156,7 +157,7 @@ export function discoverDevToolsActivePorts(home = homedir(), env = process.env)
   return found;
 }
 
-export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
+export function detectExistingTailscaleFunnelInfo(port, spawnSyncImpl = spawnSync) {
   try {
     const res = spawnSyncImpl('tailscale', ['funnel', 'status'], {
       encoding: 'utf8',
@@ -167,9 +168,12 @@ export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
     if (res.status !== 0 || !res.stdout) return null;
     let currentUrl = null;
     for (const line of res.stdout.split(/\r?\n/)) {
-      const urlMatch = /^(https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?)\s+\(Funnel on\)/i.exec(line.trim());
+      const urlMatch = /^(https:\/\/[a-z0-9.-]+\.ts\.net(?::(\d+))?)\s+\(Funnel on\)/i.exec(line.trim());
       if (urlMatch) {
-        currentUrl = urlMatch[1];
+        currentUrl = {
+          publicUrl: urlMatch[1],
+          httpsPort: urlMatch[2] ? Number.parseInt(urlMatch[2], 10) : 443,
+        };
         continue;
       }
       if (currentUrl && new RegExp(`proxy\\s+http://(?:127\\.0\\.0\\.1|localhost):${port}\\b`, 'i').test(line)) {
@@ -180,6 +184,10 @@ export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
     // tailscale not installed or offline
   }
   return null;
+}
+
+export function detectExistingTailscaleFunnel(port, spawnSyncImpl = spawnSync) {
+  return detectExistingTailscaleFunnelInfo(port, spawnSyncImpl)?.publicUrl || null;
 }
 
 export function extractTunnelUrl(text) {
@@ -234,6 +242,60 @@ export function readPreferencesSafe(home = homedir()) {
   }
 }
 
+export function readGatewayPidSafe(home = homedir()) {
+  const pidPath = join(home, '.local-browser-mcp', 'gateway.pid');
+  if (!existsSync(pidPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(pidPath, 'utf8'));
+    if (parsed && typeof parsed.pid === 'number' && typeof parsed.adminToken === 'string') {
+      return parsed;
+    }
+  } catch {
+    // ignore corrupt pid file
+  }
+  return null;
+}
+
+export function readPersistedPasscodeSafe(home = homedir()) {
+  const secretPath = join(home, '.local-browser-mcp', 'gateway-secret.json');
+  if (!existsSync(secretPath)) return '';
+  try {
+    const parsed = JSON.parse(readFileSync(secretPath, 'utf8'));
+    if (typeof parsed?.oauthPasscode === 'string' && parsed.oauthPasscode.trim()) {
+      return parsed.oauthPasscode.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function isWindowsAppStub(exePath) {
+  return process.platform === 'win32' && /\\microsoft\\windowsapps\\/i.test(String(exePath || ''));
+}
+
+function killProcessTreeSafe(pid, spawnSyncImpl = spawnSync) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSyncImpl('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        encoding: 'utf8',
+        timeout: 4000,
+        windowsHide: true,
+        shell: false,
+      });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // process already gone
+  }
+}
+
 export function detectLocalTools(spawnSyncImpl = spawnSync) {
   const names = [
     { name: 'codex', role: 'agent', label: 'OpenAI Codex CLI' },
@@ -261,8 +323,11 @@ export function detectLocalTools(spawnSyncImpl = spawnSync) {
         shell: false,
       });
       if (res.status === 0 && res.stdout?.trim()) {
-        const firstPath = res.stdout.trim().split(/\r?\n/)[0].trim();
-        return { ...item, available: true, path: firstPath };
+        const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        const realPath = lines.find(l => !isWindowsAppStub(l));
+        if (realPath) {
+          return { ...item, available: true, path: realPath };
+        }
       }
     } catch {
       // ignore probe failure
@@ -383,6 +448,7 @@ export async function verifyPublicGateway(publicUrl, fetchImpl = fetchWithTimeou
 
 export function createHubService({
   env = process.env,
+  home = homedir(),
   fetchJsonImpl = fetchJsonSafe,
   fetchImpl = fetchWithTimeout,
   execImpl = execFileAsync,
@@ -407,6 +473,7 @@ export function createHubService({
     running: false,
     provider: null,
     port: 8768,
+    httpsPort: 8443,
     publicUrl: null,
     startedAt: null,
     logs: '',
@@ -423,39 +490,136 @@ export function createHubService({
     return { stdout: String(stdout || ''), stderr: String(stderr || '') };
   };
 
-  const stopGateway = () => {
+  const callGatewayAdmin = async (port, adminPath, payload = {}, timeoutMs = 2500) => {
+    const pidRec = readGatewayPidSafe(home);
+    if (!pidRec || pidRec.port !== port || !pidRec.adminToken) {
+      return null;
+    }
+    try {
+      const resp = await fetchImpl(`http://127.0.0.1:${port}${adminPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Gateway-Admin-Token': pidRec.adminToken,
+        },
+        body: JSON.stringify(payload || {}),
+      }, timeoutMs);
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const stopGateway = async (data = {}) => {
+    const port = validatePort(data?.port ?? gwMeta.port, 8768, 1024);
+
     if (gwProc) {
+      const managedPid = gwProc.pid;
       try { gwProc.kill('SIGTERM'); } catch {}
+      if (managedPid) {
+        killProcessTreeSafe(managedPid, spawnSyncImpl);
+      }
       gwProc = null;
     }
+
     gwMeta = {
       ...gwMeta,
       running: false,
       managed: false,
     };
-    return { ok: true, stopped: true };
+
+    // Check if an external or lingering gateway is still bound on the port
+    let liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1000);
+    if (liveHealth && liveHealth.status === 'ok') {
+      // First try graceful loopback admin shutdown
+      await callGatewayAdmin(port, '/_admin/shutdown', {}, 2000);
+      for (let i = 0; i < 8; i++) {
+        await new Promise(r => setTimeout(r, 250));
+        liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 800);
+        if (!liveHealth || liveHealth.status !== 'ok') break;
+      }
+    }
+
+    // If still alive and we have a matching PID record, force-stop its process tree
+    if (liveHealth && liveHealth.status === 'ok') {
+      const pidRec = readGatewayPidSafe(home);
+      if (pidRec && pidRec.port === port && pidRec.pid) {
+        killProcessTreeSafe(pidRec.pid, spawnSyncImpl);
+        for (let i = 0; i < 6; i++) {
+          await new Promise(r => setTimeout(r, 250));
+          liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 800);
+          if (!liveHealth || liveHealth.status !== 'ok') break;
+        }
+      }
+    }
+
+    const stillOnline = Boolean(liveHealth && liveHealth.status === 'ok');
+    return {
+      ok: !stillOnline,
+      stopped: !stillOnline,
+      stillOnline,
+      port,
+      ...(stillOnline ? { error: `Port 127.0.0.1:${port} is still responding (external process without PID control). Stop it manually in terminal.` } : {}),
+    };
   };
 
-  const stopTunnel = () => {
+  const stopTunnel = async (data = {}) => {
+    const port = validatePort(data?.port ?? tunnelMeta.port ?? gwMeta.port, 8768, 1024);
+
     if (tunnelProc) {
+      const tPid = tunnelProc.pid;
       try { tunnelProc.kill('SIGTERM'); } catch {}
+      if (tPid) {
+        killProcessTreeSafe(tPid, spawnSyncImpl);
+      }
       tunnelProc = null;
     }
+
+    // Also turn off persistent Tailscale Funnel if active on this port
+    const tsInfo = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
+    if (tsInfo) {
+      const cleanEnv = stripProxyEnv(env);
+      const args = tsInfo.httpsPort && tsInfo.httpsPort !== 443
+        ? ['funnel', `--https=${tsInfo.httpsPort}`, 'off']
+        : ['funnel', 'off'];
+      try {
+        spawnSyncImpl('tailscale', args, {
+          env: cleanEnv,
+          encoding: 'utf8',
+          timeout: 5000,
+          windowsHide: true,
+          shell: false,
+        });
+      } catch {
+        // ignore
+      }
+    }
+
     tunnelMeta = {
       ...tunnelMeta,
       running: false,
       publicUrl: null,
     };
-    return { ok: true, stopped: true };
+
+    const remaining = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
+    const stillLive = Boolean(remaining);
+    return {
+      ok: !stillLive,
+      stopped: !stillLive,
+      stillLive,
+      port,
+      ...(stillLive ? { error: `Tailscale Funnel (${remaining.publicUrl}) is still active; run "tailscale funnel off" manually.` } : {}),
+    };
   };
 
   return {
     health() {
-      const prefs = readPreferencesSafe();
+      const prefs = readPreferencesSafe(home);
       return {
         ok: true,
         plugin: 'agy-local-browser',
-        version: '0.12.1',
+        version: SIDECAR_VERSION,
         platform: process.platform,
         cliSource: cli.source,
         gatewayRunning: Boolean(gwProc && gwMeta.running),
@@ -470,8 +634,8 @@ export function createHubService({
       const cdp = await probeCdp(port, fetchJsonImpl);
       return {
         ...cdp,
-        activePorts: discoverDevToolsActivePorts(homedir(), env),
-        preferences: readPreferencesSafe(),
+        activePorts: discoverDevToolsActivePorts(home, env),
+        preferences: readPreferencesSafe(home),
       };
     },
 
@@ -517,7 +681,7 @@ export function createHubService({
       return {
         ok: true,
         output: (res.stdout || res.stderr).trim().slice(0, 2000),
-        preferences: readPreferencesSafe(),
+        preferences: readPreferencesSafe(home),
       };
     },
 
@@ -525,25 +689,47 @@ export function createHubService({
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
       const liveHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1200);
       const externalOnline = Boolean(liveHealth && liveHealth.status === 'ok');
-      const detectedFunnelUrl = !tunnelMeta.publicUrl ? detectExistingTailscaleFunnel(port, spawnSyncImpl) : null;
-      const effectivePublicUrl = tunnelMeta.publicUrl || detectedFunnelUrl;
-      const effectiveProvider = tunnelMeta.publicUrl ? tunnelMeta.provider : (detectedFunnelUrl ? 'tailscale' : tunnelMeta.provider);
-      const effectiveTunnelRunning = Boolean((tunnelProc && tunnelMeta.running) || detectedFunnelUrl);
+      const managedOnline = Boolean(gwProc && gwMeta.running);
+      const online = externalOnline || managedOnline;
+      const adminStatus = online ? await callGatewayAdmin(port, '/_admin/status', {}, 1500) : null;
+      const pidRec = readGatewayPidSafe(home);
+
+      const detectedTs = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
+      const effectivePublicUrl = tunnelMeta.publicUrl || detectedTs?.publicUrl || null;
+      const effectiveProvider = tunnelMeta.publicUrl
+        ? tunnelMeta.provider
+        : (detectedTs ? 'tailscale' : tunnelMeta.provider);
+      const effectiveTunnelRunning = Boolean((tunnelProc && tunnelMeta.running) || detectedTs);
+
+      const persistedPasscode = readPersistedPasscodeSafe(home);
+      const effectivePasscode = adminStatus?.passcode || (gwMeta.managed ? gwMeta.passcode : '') || persistedPasscode;
+
       return {
         ok: true,
         port,
-        online: externalOnline || Boolean(gwProc && gwMeta.running),
-        managed: Boolean(gwProc && gwMeta.running),
+        online,
+        managed: managedOnline,
+        controlSource: managedOnline ? 'managed' : (online ? 'external' : 'stopped'),
+        canAdminControl: Boolean(adminStatus?.ok),
+        pid: adminStatus?.pid ?? (pidRec?.port === port ? pidRec.pid : null),
+        uptimeSec: adminStatus?.uptimeSec ?? liveHealth?.uptimeSec ?? null,
+        killSwitchActive: Boolean(adminStatus?.killSwitchActive ?? liveHealth?.killSwitchActive),
+        sessionsCount: adminStatus?.sessionsCount ?? null,
+        totalClients: adminStatus?.totalClients ?? null,
+        activeTasks: adminStatus?.activeTasks ?? 0,
+        routes: adminStatus?.routes ?? null,
         health: liveHealth,
-        workspace: gwMeta.workspace,
-        passcode: gwMeta.managed ? gwMeta.passcode : '',
-        startedAt: gwMeta.startedAt,
+        workspace: adminStatus?.workspace || gwMeta.workspace || '',
+        passcode: effectivePasscode,
+        startedAt: adminStatus?.startedAt || gwMeta.startedAt,
         logs: gwMeta.logs.slice(-4000),
         tunnel: {
           running: effectiveTunnelRunning,
-          external: Boolean(!tunnelProc && detectedFunnelUrl),
+          external: Boolean(!tunnelProc && detectedTs),
+          persistentBg: Boolean(detectedTs),
           provider: effectiveProvider,
           port: effectiveTunnelRunning ? port : tunnelMeta.port,
+          httpsPort: detectedTs?.httpsPort ?? tunnelMeta.httpsPort ?? 8443,
           publicUrl: effectivePublicUrl,
           agentMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/agent/mcp` : null,
           browserMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/browser/mcp` : null,
@@ -555,7 +741,11 @@ export function createHubService({
     async startGateway(data = {}) {
       const port = validatePort(data.port, 8768, 1024);
       const workspace = validateWorkspaceDir(data.workspace);
-      const passcode = validatePasscode(data.passcode);
+      const rawPasscode = String(data.passcode || '').trim();
+      const persistedPasscode = readPersistedPasscodeSafe(home);
+      const passcode = rawPasscode
+        ? validatePasscode(rawPasscode)
+        : (persistedPasscode || validatePasscode(''));
       const detectedFunnelUrl = detectExistingTailscaleFunnel(port, spawnSyncImpl);
       const publicUrl = data.publicUrl ? validateHttpUrl(data.publicUrl, { requireHttps: true }) : (detectedFunnelUrl || '');
       const allowedPresets = new Set(['gemini', 'chatgpt', 'claude']);
@@ -563,8 +753,13 @@ export function createHubService({
         ? data.oauthClients.map(s => String(s).trim().toLowerCase()).filter(s => allowedPresets.has(s))
         : ['gemini', 'chatgpt', 'claude'];
 
-      if (gwProc) {
-        stopGateway();
+      // Cleanly stop any existing managed OR external gateway on this port before starting
+      const existingHealth = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 800);
+      if (gwProc || (existingHealth && existingHealth.status === 'ok')) {
+        const stopRes = await stopGateway({ port });
+        if (stopRes.stillOnline) {
+          throw new Error(stopRes.error || `Port 127.0.0.1:${port} is already occupied by an unmanaged process.`);
+        }
       }
 
       const args = [
@@ -575,8 +770,10 @@ export function createHubService({
         '--host', '127.0.0.1',
         '--port', String(port),
         '--auth', 'oauth',
-        '--auth-passcode', passcode,
       ];
+      if (rawPasscode) {
+        args.push('--auth-passcode', passcode);
+      }
       if (oauthClients.length > 0) {
         args.push('--oauth-clients', oauthClients.join(','));
       }
@@ -613,8 +810,8 @@ export function createHubService({
       });
 
       let health = null;
-      for (let i = 0; i < 20; i++) {
-        await new Promise(r => setTimeout(r, 300));
+      for (let i = 0; i < 25; i++) {
+        await new Promise(r => setTimeout(r, 250));
         if (!gwMeta.running) break;
         health = await fetchJsonImpl(`http://127.0.0.1:${port}/health`, 1000);
         if (health && health.status === 'ok') break;
@@ -624,38 +821,88 @@ export function createHubService({
         throw new Error(`Gateway failed to become healthy on 127.0.0.1:${port}. Logs: ${gwMeta.logs.slice(-600)}`);
       }
 
+      const adminStatus = await callGatewayAdmin(port, '/_admin/status', {}, 1500);
+      const effectivePasscode = adminStatus?.passcode || passcode;
+      gwMeta.passcode = effectivePasscode;
+
       return {
         ok: true,
         port,
         workspace,
-        passcode,
+        passcode: effectivePasscode,
         health,
         oauthMetadataUrl: `http://127.0.0.1:${port}/.well-known/oauth-authorization-server`,
       };
     },
 
-    stopGateway() {
-      return stopGateway();
+    async stopGateway(data = {}) {
+      return await stopGateway(data);
     },
 
     async startTunnel(data = {}) {
-      const provider = String(data.provider || 'cloudflared').toLowerCase();
+      const provider = String(data.provider || 'tailscale').toLowerCase();
       if (!SUPPORTED_TUNNELS.includes(provider)) {
         throw new Error(`Unsupported tunnel provider: ${provider}`);
       }
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const cleanEnv = stripProxyEnv(env);
 
-      if (tunnelProc) {
-        stopTunnel();
+      // Tailscale Funnel persistent background mode (--bg) survives Antigravity restarts
+      if (provider === 'tailscale') {
+        if (tunnelProc) {
+          const tPid = tunnelProc.pid;
+          try { tunnelProc.kill('SIGTERM'); } catch {}
+          if (tPid) killProcessTreeSafe(tPid, spawnSyncImpl);
+          tunnelProc = null;
+        }
+        const existing = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
+        const httpsPort = validatePort(data.httpsPort ?? existing?.httpsPort, 8443, 443);
+        const res = spawnSyncImpl(
+          'tailscale',
+          ['funnel', '--bg', `--https=${httpsPort}`, `http://127.0.0.1:${port}`],
+          {
+            env: cleanEnv,
+            encoding: 'utf8',
+            timeout: 12000,
+            windowsHide: true,
+            shell: false,
+          }
+        );
+        const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+        const detected = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
+        const publicUrl = detected?.publicUrl || extractTunnelUrl(combined);
+        if (res.status !== 0 && !publicUrl) {
+          throw new Error(`tailscale funnel --bg failed: ${combined.slice(0, 400) || `exit ${res.status}`}`);
+        }
+        tunnelMeta = {
+          running: Boolean(publicUrl),
+          provider: 'tailscale',
+          port,
+          httpsPort: detected?.httpsPort ?? httpsPort,
+          publicUrl,
+          startedAt: new Date().toISOString(),
+          logs: combined.slice(-4000),
+        };
+        return {
+          ok: true,
+          provider: 'tailscale',
+          persistentBg: true,
+          port,
+          running: Boolean(publicUrl),
+          publicUrl,
+          agentMcpUrl: publicUrl ? `${publicUrl}/agent/mcp` : null,
+          browserMcpUrl: publicUrl ? `${publicUrl}/browser/mcp` : null,
+          logs: tunnelMeta.logs.slice(-2000),
+        };
       }
 
-      const cleanEnv = stripProxyEnv(env);
-      const bin = provider === 'cloudflared' ? 'cloudflared' : 'tailscale';
-      const args = provider === 'cloudflared'
-        ? ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`]
-        : ['funnel', String(port)];
+      // Cloudflare Quick Tunnel (managed foreground child process)
+      if (tunnelProc) {
+        await stopTunnel({ port });
+      }
 
-      const child = spawnImpl(bin, args, {
+      const args = ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', `http://127.0.0.1:${port}`];
+      const child = spawnImpl('cloudflared', args, {
         env: cleanEnv,
         windowsHide: true,
         shell: false,
@@ -667,6 +914,7 @@ export function createHubService({
         running: true,
         provider,
         port,
+        httpsPort: 443,
         publicUrl: null,
         startedAt: new Date().toISOString(),
         logs: '',
@@ -711,8 +959,8 @@ export function createHubService({
       };
     },
 
-    stopTunnel() {
-      return stopTunnel();
+    async stopTunnel(data = {}) {
+      return await stopTunnel(data);
     },
 
     verifyTunnel(data = {}) {
@@ -722,6 +970,104 @@ export function createHubService({
         throw new Error('No public HTTPS URL available to verify');
       }
       return verifyPublicGateway(targetUrl, fetchImpl);
+    },
+
+    async toggleRoute(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/route/toggle', {
+        route: data.route,
+        enabled: data.enabled,
+        leaseMinutes: data.leaseMinutes,
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable (restart gateway to upgrade to v0.13.0)');
+      }
+      return res;
+    },
+
+    async restartUpstream(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/upstream/restart', { route: data.route }, 15000);
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Failed to restart upstream');
+      }
+      return res;
+    },
+
+    async listSessions(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/auth/sessions', {});
+      if (!res || res.ok === false) {
+        return { ok: true, available: false, sessions: [] };
+      }
+      return { ok: true, available: true, sessions: res.sessions || [] };
+    },
+
+    async revokeSessions(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/auth/revoke', {
+        clientId: data.clientId,
+        all: Boolean(data.all),
+        clearClients: Boolean(data.clearClients),
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable');
+      }
+      return res;
+    },
+
+    async rotatePasscode(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const rawNew = String(data.newPasscode || '').trim();
+      const validated = rawNew ? validatePasscode(rawNew) : undefined;
+      const res = await callGatewayAdmin(port, '/_admin/auth/rotate-passcode', {
+        newPasscode: validated,
+        revokeExisting: data.revokeExisting !== false,
+        clearClients: Boolean(data.clearClients),
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable');
+      }
+      if (res.passcode) {
+        gwMeta.passcode = res.passcode;
+      }
+      return res;
+    },
+
+    async triggerKillSwitch(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const active = data.active !== false;
+      const adminRes = await callGatewayAdmin(port, '/_admin/kill-switch', {
+        active,
+        revokeSessions: data.revokeSessions !== false,
+        stopTasks: data.stopTasks !== false,
+      });
+      let tunnelStopped = false;
+      if (active && data.stopTunnel !== false) {
+        const tsRes = await stopTunnel({ port });
+        tunnelStopped = Boolean(tsRes.stopped);
+      }
+      if (!adminRes && !tunnelStopped) {
+        throw new Error('Gateway admin control unavailable and no active tunnel was stopped');
+      }
+      return {
+        ok: true,
+        killSwitchActive: active,
+        tunnelStopped,
+        ...(adminRes || {}),
+      };
+    },
+
+    async recentAudit(data = {}) {
+      const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+      const res = await callGatewayAdmin(port, '/_admin/audit/recent', {
+        limit: data.limit ?? 30,
+        route: data.route,
+      });
+      if (!res || res.ok === false) {
+        return { ok: true, available: false, events: [] };
+      }
+      return { ok: true, available: true, events: res.events || [] };
     },
 
     detectTools() {
@@ -740,14 +1086,14 @@ export function createHubService({
       const detectedBase = tunnelMeta.publicUrl || detectExistingTailscaleFunnel(port, spawnSyncImpl);
       const rawUrl = String(data.mcpUrl || (detectedBase ? `${detectedBase}/agent/mcp` : '')).trim();
       const mcpUrl = validateHttpUrl(rawUrl, { requireHttps: true });
-      const passcode = String(data.passcode || gwMeta.passcode || '').trim();
+      const passcode = String(data.passcode || gwMeta.passcode || readPersistedPasscodeSafe(home) || '').trim();
       const appName = String(data.appName || '').trim().slice(0, 64);
 
       const args = ['devmode-connect', '--url', mcpUrl, '--json'];
       if (passcode) args.push('--passcode', passcode);
       if (appName) args.push('--app-name', appName);
 
-      const activePorts = discoverDevToolsActivePorts(homedir(), env);
+      const activePorts = discoverDevToolsActivePorts(home, env);
       const chromePort = activePorts.find(p => p.channel === 'chrome');
       if (chromePort?.wsUrl) {
         args.push('--cdp-url', chromePort.wsUrl);
@@ -769,7 +1115,7 @@ export function createHubService({
       }
       const args = ['ask', prompt, '--json'];
       if (data.closeTab !== false) args.push('--close');
-      const activePorts = discoverDevToolsActivePorts(homedir(), env);
+      const activePorts = discoverDevToolsActivePorts(home, env);
       const chromePort = activePorts.find(p => p.channel === 'chrome');
       if (chromePort?.wsUrl) {
         args.push('--channel', 'chrome', '--cdp-url', chromePort.wsUrl);
@@ -784,8 +1130,19 @@ export function createHubService({
     },
 
     shutdown() {
-      stopTunnel();
-      stopGateway();
+      // Only terminate foreground processes spawned by THIS Sidecar; keep persistent Tailscale --bg intact
+      if (tunnelProc) {
+        const tPid = tunnelProc.pid;
+        try { tunnelProc.kill('SIGTERM'); } catch {}
+        if (tPid) killProcessTreeSafe(tPid, spawnSyncImpl);
+        tunnelProc = null;
+      }
+      if (gwProc) {
+        const gPid = gwProc.pid;
+        try { gwProc.kill('SIGTERM'); } catch {}
+        if (gPid) killProcessTreeSafe(gPid, spawnSyncImpl);
+        gwProc = null;
+      }
     },
   };
 }

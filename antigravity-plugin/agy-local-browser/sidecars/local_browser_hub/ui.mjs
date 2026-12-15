@@ -4,23 +4,25 @@ export function createSidecarHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Local Browser &amp; Gemini Gateway</title>
+<title>Local Browser · MCP Gateway</title>
 <style>
   :root {
     --lbm-bg: var(--background, #0d1117);
     --lbm-fg: var(--foreground, #e6edf3);
-    --lbm-muted: color-mix(in srgb, var(--foreground, #e6edf3) 76%, transparent);
-    --lbm-card: color-mix(in srgb, var(--foreground, #e6edf3) 5%, var(--background, #0d1117));
-    --lbm-border: color-mix(in srgb, var(--foreground, #e6edf3) 16%, transparent);
+    --lbm-muted: color-mix(in srgb, var(--foreground, #e6edf3) 72%, transparent);
+    --lbm-card: color-mix(in srgb, var(--foreground, #e6edf3) 4.5%, var(--background, #0d1117));
+    --lbm-border: color-mix(in srgb, var(--foreground, #e6edf3) 15%, transparent);
     --lbm-input-bg: color-mix(in srgb, var(--foreground, #e6edf3) 8%, var(--background, #0d1117));
     --lbm-accent: #38bdf8;
     --lbm-accent-bg: rgba(56, 189, 248, 0.16);
     --lbm-ok: #34d399;
-    --lbm-ok-bg: rgba(52, 211, 153, 0.16);
+    --lbm-ok-solid: #059669;
+    --lbm-ok-bg: rgba(52, 211, 153, 0.14);
     --lbm-warn: #fbbf24;
-    --lbm-warn-bg: rgba(251, 191, 36, 0.16);
+    --lbm-warn-bg: rgba(251, 191, 36, 0.14);
     --lbm-err: #f87171;
-    --lbm-err-bg: rgba(248, 113, 113, 0.16);
+    --lbm-err-solid: #dc2626;
+    --lbm-err-bg: rgba(248, 113, 113, 0.15);
   }
   * { box-sizing: border-box; }
   body {
@@ -32,21 +34,30 @@ export function createSidecarHtml() {
     font-size: 13px;
     line-height: 1.45;
   }
-  .app { padding: 12px; }
+  .app { padding: 10px 12px 18px; max-width: 100%; overflow-x: hidden; }
   .header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     margin-bottom: 10px;
+    flex-wrap: wrap;
   }
   .title-wrap {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 180px;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     min-width: 0;
   }
-  .title { font-size: 14px; font-weight: 700; white-space: nowrap; }
   .pill {
     display: inline-flex;
     align-items: center;
@@ -58,11 +69,13 @@ export function createSidecarHtml() {
     background: var(--lbm-accent-bg);
     color: var(--lbm-accent);
     white-space: nowrap;
+    flex-shrink: 0;
   }
   .pill.ok { background: var(--lbm-ok-bg); color: var(--lbm-ok); }
   .pill.warn { background: var(--lbm-warn-bg); color: var(--lbm-warn); }
   .pill.err { background: var(--lbm-err-bg); color: var(--lbm-err); }
-  .header-actions { display: flex; align-items: center; gap: 6px; }
+  .pill.muted { background: var(--lbm-input-bg); color: var(--lbm-muted); }
+  .header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   button {
     appearance: none;
     border: 1px solid var(--lbm-border);
@@ -73,22 +86,116 @@ export function createSidecarHtml() {
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+    transition: border-color 0.15s, background 0.15s, opacity 0.15s, transform 0.08s;
+    white-space: nowrap;
   }
-  button:hover { border-color: var(--lbm-accent); }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button:hover:not(:disabled) { border-color: var(--lbm-accent); }
+  button:active:not(:disabled) { transform: translateY(0.5px); }
+  button:disabled { opacity: 0.42; cursor: not-allowed; }
   button.primary {
     background: #0284c7;
     border-color: #38bdf8;
     color: #ffffff;
     font-weight: 600;
   }
-  button.primary:hover { background: #0369a1; }
+  button.primary:hover:not(:disabled) { background: #0369a1; }
+  button.power-on {
+    background: var(--lbm-ok-solid);
+    border-color: var(--lbm-ok);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  button.power-on:hover:not(:disabled) { background: #047857; }
+  button.power-off {
+    background: var(--lbm-err-solid);
+    border-color: var(--lbm-err);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  button.power-off:hover:not(:disabled) { background: #b91c1c; }
   button.danger {
     background: var(--lbm-err-bg);
     border-color: var(--lbm-err);
     color: var(--lbm-err);
+    font-weight: 600;
   }
+  button.danger.armed {
+    background: var(--lbm-err-solid);
+    color: #ffffff;
+    animation: pulse-ring 1s infinite;
+  }
+  button.toggle-on {
+    background: var(--lbm-ok-bg);
+    border-color: var(--lbm-ok);
+    color: var(--lbm-ok);
+    font-weight: 600;
+    padding: 3px 9px;
+    font-size: 11px;
+  }
+  button.toggle-off {
+    background: var(--lbm-input-bg);
+    border-color: var(--lbm-border);
+    color: var(--lbm-muted);
+    font-weight: 600;
+    padding: 3px 9px;
+    font-size: 11px;
+  }
+  button.sm { padding: 3px 8px; font-size: 11px; }
+  @keyframes pulse-dot {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+    60% { box-shadow: 0 0 0 6px rgba(52, 211, 153, 0); }
+  }
+  @keyframes pulse-ring {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(248, 113, 113, 0.55); }
+    60% { box-shadow: 0 0 0 5px rgba(248, 113, 113, 0); }
+  }
+  .status-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--lbm-border);
+    background: var(--lbm-input-bg);
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .status-banner.live {
+    border-color: rgba(52, 211, 153, 0.55);
+    background: var(--lbm-ok-bg);
+  }
+  .status-banner.off {
+    border-color: var(--lbm-border);
+    background: var(--lbm-input-bg);
+  }
+  .status-banner.busy {
+    border-color: rgba(251, 191, 36, 0.55);
+    background: var(--lbm-warn-bg);
+  }
+  .status-banner.err {
+    border-color: rgba(248, 113, 113, 0.65);
+    background: var(--lbm-err-bg);
+  }
+  .status-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 160px;
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--lbm-muted);
+  }
+  .dot.live { background: var(--lbm-ok); animation: pulse-dot 2s infinite; }
+  .dot.busy { background: var(--lbm-warn); }
+  .dot.err { background: var(--lbm-err); }
+  .status-text { font-size: 12px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .status-meta { font-size: 11px; color: var(--lbm-muted); }
   .tabs {
     display: flex;
     gap: 4px;
@@ -152,6 +259,8 @@ export function createSidecarHtml() {
     outline: none;
     border-color: var(--lbm-accent);
   }
+  .input-row { display: flex; gap: 4px; align-items: center; }
+  .input-row input { flex: 1; min-width: 0; }
   .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .muted { color: var(--lbm-muted); font-size: 11.5px; }
   .toast {
@@ -186,14 +295,54 @@ export function createSidecarHtml() {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 7px 8px;
     border-radius: 6px;
     border: 1px solid var(--lbm-border);
     margin-bottom: 6px;
+    background: color-mix(in srgb, var(--lbm-bg) 55%, var(--lbm-card));
   }
-  .kv-main { min-width: 0; overflow: hidden; }
-  .kv-title { font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .kv-sub { font-size: 11px; color: var(--lbm-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-main { min-width: 0; flex: 1 1 120px; overflow: hidden; }
+  .kv-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .kv-sub {
+    font-size: 11px;
+    color: var(--lbm-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  details.card > summary {
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-weight: 600;
+    font-size: 12.5px;
+    user-select: none;
+  }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card[open] > summary { margin-bottom: 8px; }
+  .audit-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 6px;
+    border-bottom: 1px dashed var(--lbm-border);
+    font-size: 11px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .audit-line:last-child { border-bottom: none; }
   .tool-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -226,31 +375,48 @@ export function createSidecarHtml() {
 <div class="app">
   <div class="header">
     <div class="title-wrap">
-      <span class="title">Local Browser</span>
+      <span class="title">Local Browser · MCP Gateway</span>
       <span id="healthBadge" class="pill">Loading...</span>
+      <span id="sessionsPill" class="pill muted" style="display:none;">0 会话</span>
     </div>
     <div class="header-actions">
-      <button id="langBtn" type="button">EN / 中文</button>
-      <button id="refreshBtn" type="button" data-i18n="refresh">刷新</button>
+      <button id="killSwitchBtn" class="danger sm" type="button" data-i18n="killSwitch">紧急熔断</button>
+      <button id="langBtn" class="sm" type="button">EN / 中文</button>
+      <button id="refreshBtn" class="sm" type="button" data-i18n="refresh">刷新</button>
     </div>
   </div>
 
   <div id="toast" class="toast"></div>
 
   <div class="tabs">
-    <button class="tab active" data-tab="gateway" data-i18n="tabGateway">Gemini 反向网关</button>
+    <button class="tab active" data-tab="gateway" data-i18n="tabGateway">多路由控制面</button>
     <button class="tab" data-tab="browser" data-i18n="tabBrowser">真实浏览器 CDP</button>
     <button class="tab" data-tab="agents" data-i18n="tabAgents">多 Agent CLI</button>
     <button class="tab" data-tab="workflows" data-i18n="tabWorkflows">快捷工作流</button>
   </div>
 
-  <!-- TAB 1: Gemini Reverse-Control Gateway -->
+  <!-- TAB 1: Multi-Route Control Plane -->
   <section id="panel-gateway" class="panel active">
     <div class="card">
       <div class="card-head">
-        <span data-i18n="gwTitle">OAuth 2.1 多路由总控网关 (/agent/mcp + /browser/mcp)</span>
-        <span id="gwBadge" class="pill warn">OFFLINE</span>
+        <span data-i18n="gwTitle">OAuth 2.1 本地总控网关 (持久稳态)</span>
+        <span id="gwSourceBadge" class="pill muted">STOPPED</span>
       </div>
+
+      <div id="gwBanner" class="status-banner off">
+        <div class="status-left">
+          <span id="gwDot" class="dot"></span>
+          <div style="min-width:0;">
+            <div id="gwBannerText" class="status-text">已停止</div>
+            <div id="gwBannerMeta" class="status-meta">127.0.0.1:8768 未监听</div>
+          </div>
+        </div>
+        <div class="row">
+          <button id="startGwBtn" class="power-on" type="button" data-i18n="startGw">开启网关</button>
+          <button id="stopGwBtn" class="danger" type="button" data-i18n="stopGw" disabled>停止网关</button>
+        </div>
+      </div>
+
       <div class="grid">
         <div class="field full">
           <label data-i18n="workspaceLabel">沙盒锁定工作区目录 (--workspace)</label>
@@ -261,8 +427,11 @@ export function createSidecarHtml() {
           <input id="gwPort" type="number" min="1024" max="65535" value="8768">
         </div>
         <div class="field">
-          <label data-i18n="gwPasscode">OAuth 本地口令 (留空自动生成)</label>
-          <input id="gwPasscode" placeholder="auto-generated">
+          <label data-i18n="gwPasscode">OAuth 本地口令 (留空沿用持久口令)</label>
+          <div class="input-row">
+            <input id="gwPasscode" type="password" autocomplete="off" placeholder="••••••••">
+            <button id="toggleInputPassBtn" class="sm" type="button" data-i18n="show">显示</button>
+          </div>
         </div>
         <div class="field full">
           <label data-i18n="oauthClientsLabel">放行的云端 AI OAuth 回调平台</label>
@@ -273,39 +442,75 @@ export function createSidecarHtml() {
           </div>
         </div>
       </div>
-      <div class="row" style="margin-top:8px;">
-        <button id="startGwBtn" class="primary" type="button" data-i18n="startGw">启动 OAuth 网关</button>
-        <button id="stopGwBtn" class="danger" type="button" data-i18n="stopGw">停止网关</button>
-      </div>
-      <div id="gwInfoBox" style="margin-top:8px;"></div>
+
+      <div id="gwSecretBox" style="margin-top:8px;"></div>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <span data-i18n="tunnelTitle">公网 HTTPS 隧道 (自动清 Proxy 防 429)</span>
-        <span id="tunnelBadge" class="pill warn">IDLE</span>
+        <span data-i18n="tunnelTitle">公网 HTTPS 隧道 &amp; 路由控制矩阵</span>
+        <span id="tunnelBadge" class="pill muted">OFF</span>
       </div>
-      <div class="row" style="margin-bottom:8px;">
-        <select id="tunnelProvider" style="flex:1; min-width:140px;">
-          <option value="cloudflared">Cloudflare Quick Tunnel (免域名 · --protocol http2)</option>
-          <option value="tailscale">Tailscale Funnel (固定 *.ts.net HTTPS)</option>
-        </select>
-        <button id="startTunnelBtn" class="primary" type="button" data-i18n="startTunnel">开启公网隧道</button>
-        <button id="stopTunnelBtn" class="danger" type="button" data-i18n="stopTunnel">关闭隧道</button>
-      </div>
-      <div id="tunnelEndpoints"></div>
-      <div class="grid" style="margin-top:6px;">
-        <div class="field full">
-          <label data-i18n="appNameLabel">Gemini 自定义 App 名称 (避免重名冲突，留空自动处理)</label>
-          <input id="devAppName" placeholder="Local Agent Bridge">
+
+      <div id="tunnelBanner" class="status-banner off">
+        <div class="status-left">
+          <span id="tunnelDot" class="dot"></span>
+          <div style="min-width:0;">
+            <div id="tunnelBannerText" class="status-text">公网隧道未开启</div>
+            <div id="tunnelBannerMeta" class="status-meta">推荐 Tailscale Funnel (--bg 后台常驻，重启不掉线)</div>
+          </div>
+        </div>
+        <div class="row">
+          <button id="startTunnelBtn" class="power-on" type="button" data-i18n="startTunnel">开启隧道</button>
+          <button id="stopTunnelBtn" class="danger" type="button" data-i18n="stopTunnel" disabled>关闭隧道</button>
         </div>
       </div>
-      <div class="row" style="margin-top:6px;">
+
+      <div class="row" style="margin-bottom:8px;">
+        <select id="tunnelProvider" style="flex:1; min-width:140px;">
+          <option value="tailscale">Tailscale Funnel (固定 *.ts.net · --bg 后台常驻)</option>
+          <option value="cloudflared">Cloudflare Quick Tunnel (免域名 · --protocol http2)</option>
+        </select>
         <button id="verifyTunnelBtn" type="button" data-i18n="verifyTunnel">公网 OAuth 自检</button>
-        <button id="autoConnectDevModeBtn" class="primary" type="button" data-i18n="autoConnectDevMode">一键自动接入 Gemini DevMode</button>
+      </div>
+
+      <div id="routeMatrix"></div>
+
+      <div class="grid" style="margin-top:6px;">
+        <div class="field full">
+          <label data-i18n="appNameLabel">Gemini 自定义 App 名称 (防重名冲突，留空自动处理)</label>
+          <div class="input-row">
+            <input id="devAppName" placeholder="Local Agent Bridge">
+            <button id="autoConnectDevModeBtn" class="primary" type="button" data-i18n="autoConnectDevMode">一键接入 Gemini DevMode</button>
+          </div>
+        </div>
       </div>
       <div id="verifyResult" class="muted" style="margin-top:6px;"></div>
     </div>
+
+    <details id="sessionsDrawer" class="card">
+      <summary>
+        <span data-i18n="sessionsTitle">已配对云端会话 (输一次配对码 · 90天滑动续期)</span>
+        <span id="sessionsDrawerCount" class="pill muted">0</span>
+      </summary>
+      <div class="row" style="margin-bottom:8px;">
+        <button id="refreshSessionsBtn" class="sm" type="button" data-i18n="refresh">刷新</button>
+        <button id="revokeAllBtn" class="danger sm" type="button" data-i18n="revokeAll">吊销全部会话</button>
+        <button id="cleanAllClientsBtn" class="danger sm" type="button" data-i18n="cleanAllClients">清空并吊销全部客户端</button>
+      </div>
+      <div id="sessionsList" class="muted">展开后自动加载...</div>
+    </details>
+
+    <details id="auditDrawer" class="card">
+      <summary>
+        <span data-i18n="auditTitle">实时 MCP 调用审计流</span>
+        <span id="auditDrawerCount" class="pill muted">0</span>
+      </summary>
+      <div class="row" style="margin-bottom:6px;">
+        <button id="refreshAuditBtn" class="sm" type="button" data-i18n="refresh">刷新</button>
+      </div>
+      <div id="auditList" class="muted">展开后自动加载...</div>
+    </details>
   </section>
 
   <!-- TAB 2: Real Local Browser CDP -->
@@ -409,23 +614,33 @@ export function createSidecarHtml() {
   const I18N = {
     zh: {
       refresh: '刷新',
-      tabGateway: 'Gemini 反向网关',
+      killSwitch: '紧急熔断',
+      killConfirm: '确认熔断?',
+      tabGateway: '多路由控制面',
       tabBrowser: '真实浏览器 CDP',
       tabAgents: '多 Agent CLI',
       tabWorkflows: '快捷工作流',
-      gwTitle: 'OAuth 2.1 多路由总控网关 (/agent/mcp + /browser/mcp)',
+      gwTitle: 'OAuth 2.1 本地总控网关 (持久稳态)',
       workspaceLabel: '沙盒锁定工作区目录 (--workspace)',
       gwPort: '本地回环端口 (127.0.0.1)',
-      gwPasscode: 'OAuth 本地口令 (留空自动生成)',
+      gwPasscode: 'OAuth 本地口令 (留空沿用持久口令)',
       oauthClientsLabel: '放行的云端 AI OAuth 回调平台',
-      startGw: '启动 OAuth 网关',
+      startGw: '开启网关',
+      restartGw: '重载配置',
       stopGw: '停止网关',
-      tunnelTitle: '公网 HTTPS 隧道 (自动清 Proxy 防 429)',
-      startTunnel: '开启公网隧道',
+      tunnelTitle: '公网 HTTPS 隧道 & 路由控制矩阵',
+      startTunnel: '开启隧道',
       stopTunnel: '关闭隧道',
       verifyTunnel: '公网 OAuth 自检',
-      autoConnectDevMode: '一键自动接入 Gemini DevMode',
+      autoConnectDevMode: '一键接入 Gemini DevMode',
       appNameLabel: 'Gemini 自定义 App 名称 (防重名冲突，留空自动处理)',
+      sessionsTitle: '已配对云端会话 (输一次配对码 · 90天滑动续期)',
+      auditTitle: '实时 MCP 调用审计流',
+      revokeAll: '吊销全部会话',
+      cleanAllClients: '清空并吊销全部客户端',
+      show: '显示',
+      hide: '隐藏',
+      rotate: '轮换口令',
       browserTitle: '本机真实 Chrome / Edge / Brave (CDP)',
       channel: '浏览器通道',
       startUrl: '初始网址 (可选)',
@@ -444,23 +659,33 @@ export function createSidecarHtml() {
     },
     en: {
       refresh: 'Refresh',
-      tabGateway: 'Gemini Gateway',
+      killSwitch: 'Kill Switch',
+      killConfirm: 'Confirm Kill?',
+      tabGateway: 'Control Plane',
       tabBrowser: 'Real Browser CDP',
       tabAgents: 'Agent CLIs',
       tabWorkflows: 'Workflows',
-      gwTitle: 'OAuth 2.1 Multi-Route Gateway (/agent/mcp + /browser/mcp)',
+      gwTitle: 'OAuth 2.1 Local Control Gateway (Persistent)',
       workspaceLabel: 'Confined Workspace Root (--workspace)',
       gwPort: 'Loopback Port (127.0.0.1)',
-      gwPasscode: 'OAuth Consent Passcode (auto if blank)',
+      gwPasscode: 'OAuth Passcode (reuses persisted secret if blank)',
       oauthClientsLabel: 'Allowed Cloud AI OAuth Platforms',
-      startGw: 'Start OAuth Gateway',
+      startGw: 'Start Gateway',
+      restartGw: 'Restart',
       stopGw: 'Stop Gateway',
-      tunnelTitle: 'Public HTTPS Tunnel (Proxy-Stripped)',
+      tunnelTitle: 'Public HTTPS Tunnel & Route Matrix',
       startTunnel: 'Start Tunnel',
       stopTunnel: 'Stop Tunnel',
       verifyTunnel: 'Verify Public OAuth',
-      autoConnectDevMode: '1-Click Auto-Link Gemini DevMode',
+      autoConnectDevMode: '1-Click Link Gemini DevMode',
       appNameLabel: 'Custom App Name in Gemini (auto-deduplicated if blank)',
+      sessionsTitle: 'Paired Cloud Sessions (90d Sliding Refresh)',
+      auditTitle: 'Live MCP Audit Stream',
+      revokeAll: 'Revoke All Sessions',
+      cleanAllClients: 'Clear All Clients & Tokens',
+      show: 'Show',
+      hide: 'Hide',
+      rotate: 'Rotate',
       browserTitle: 'Local Chrome / Edge / Brave (CDP)',
       channel: 'Channel',
       startUrl: 'Initial URL (optional)',
@@ -519,15 +744,29 @@ export function createSidecarHtml() {
 
   let lang = 'zh';
   let lastGatewayState = null;
+  let revealPasscode = false;
+  let gwTransition = null; // null | 'starting' | 'stopping'
+  let tunnelTransition = null; // null | 'starting' | 'stopping'
+  let killArmedTimer = null;
 
   const $ = id => document.getElementById(id);
+
+  function fmtUptime(sec) {
+    if (typeof sec !== 'number' || sec < 0) return '';
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = Math.floor(sec % 60);
+    if (h > 0) return h + 'h ' + m + 'm';
+    if (m > 0) return m + 'm ' + s + 's';
+    return s + 's';
+  }
 
   function showToast(msg, kind = 'ok') {
     const el = $('toast');
     el.textContent = msg;
     el.className = 'toast show ' + kind;
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => { el.className = 'toast'; }, 4200);
+    showToast._t = setTimeout(() => { el.className = 'toast'; }, 4500);
   }
 
   async function api(path, body = {}) {
@@ -598,9 +837,7 @@ export function createSidecarHtml() {
         showToast(lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok');
         return;
       }
-    } catch {
-      // Sandboxed webview iframe blocks navigator.clipboard; fall through cleanly
-    }
+    } catch {}
     try {
       const ta = document.createElement('textarea');
       ta.value = val;
@@ -614,9 +851,7 @@ export function createSidecarHtml() {
         showToast(lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok');
         return;
       }
-    } catch {
-      // Fall back to OS-native clipboard bridge
-    }
+    } catch {}
     try {
       await api('/api/clipboard/copy', { text: val });
       showToast(lang === 'zh' ? '已复制到系统剪贴板' : 'Copied to OS clipboard', 'ok');
@@ -649,6 +884,7 @@ export function createSidecarHtml() {
     }
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.className = 'sm';
     btn.textContent = I18N[lang].copy;
     btn.addEventListener('click', () => copyText(value));
     right.appendChild(btn);
@@ -658,54 +894,471 @@ export function createSidecarHtml() {
 
   function renderGatewayState(st) {
     lastGatewayState = st;
-    const gb = $('gwBadge');
-    if (st.online) {
-      gb.textContent = 'ONLINE :' + st.port;
-      gb.className = 'pill ok';
+    if (st.workspace && !$('gwWorkspace').value.trim()) {
+      $('gwWorkspace').value = st.workspace;
+    }
+
+    // Sessions pill in header
+    const sp = $('sessionsPill');
+    if (typeof st.sessionsCount === 'number') {
+      sp.style.display = 'inline-flex';
+      sp.textContent = st.sessionsCount + (lang === 'zh' ? ' 活跃会话' : ' sessions');
+      sp.className = 'pill ' + (st.sessionsCount > 0 ? 'ok' : 'muted');
     } else {
-      gb.textContent = 'OFFLINE :' + st.port;
-      gb.className = 'pill warn';
+      sp.style.display = 'none';
     }
 
-    const box = $('gwInfoBox');
-    box.innerHTML = '';
-    if (st.online) {
-      const routes = (st.health && Array.isArray(st.health.routes)) ? st.health.routes.join(', ') : '/browser/mcp, /agent/mcp';
-      box.appendChild(makeKvRow('Local Health', 'http://127.0.0.1:' + st.port + '/health (' + routes + ')', 'OK'));
-      if (st.passcode) {
-        box.appendChild(makeKvRow('OAuth Consent Passcode', st.passcode, 'SECRET'));
+    // Gateway ON/OFF State Machine UI
+    const banner = $('gwBanner');
+    const dot = $('gwDot');
+    const bText = $('gwBannerText');
+    const bMeta = $('gwBannerMeta');
+    const srcBadge = $('gwSourceBadge');
+    const startBtn = $('startGwBtn');
+    const stopBtn = $('stopGwBtn');
+
+    if (gwTransition === 'starting') {
+      banner.className = 'status-banner busy';
+      dot.className = 'dot busy';
+      bText.textContent = lang === 'zh' ? '正在启动网关并探活...' : 'Starting gateway...';
+      bMeta.textContent = '127.0.0.1:' + st.port;
+      srcBadge.textContent = 'STARTING';
+      srcBadge.className = 'pill warn';
+      startBtn.disabled = true;
+      stopBtn.disabled = true;
+      startBtn.textContent = lang === 'zh' ? '启动中...' : 'Starting...';
+    } else if (gwTransition === 'stopping') {
+      banner.className = 'status-banner busy';
+      dot.className = 'dot busy';
+      bText.textContent = lang === 'zh' ? '正在停止网关并校验端口释放...' : 'Stopping gateway...';
+      bMeta.textContent = '127.0.0.1:' + st.port;
+      srcBadge.textContent = 'STOPPING';
+      srcBadge.className = 'pill warn';
+      startBtn.disabled = true;
+      stopBtn.disabled = true;
+      stopBtn.textContent = lang === 'zh' ? '停止中...' : 'Stopping...';
+    } else if (st.online) {
+      const killed = Boolean(st.killSwitchActive);
+      banner.className = 'status-banner ' + (killed ? 'err' : 'live');
+      dot.className = 'dot ' + (killed ? 'err' : 'live');
+      bText.textContent = killed
+        ? (lang === 'zh' ? '已熔断 (所有公网路由已拦截)' : 'KILL SWITCH ACTIVE')
+        : (lang === 'zh' ? ('运行中 · :' + st.port) : ('RUNNING · :' + st.port));
+      const parts = [];
+      if (st.pid) parts.push('PID ' + st.pid);
+      if (typeof st.uptimeSec === 'number') parts.push((lang === 'zh' ? '已运行 ' : 'Up ') + fmtUptime(st.uptimeSec));
+      parts.push(st.managed ? (lang === 'zh' ? 'Sidecar 托管' : 'Managed') : (lang === 'zh' ? '外部常驻进程' : 'External Daemon'));
+      bMeta.textContent = parts.join(' · ');
+      srcBadge.textContent = killed ? 'LOCKED' : ('ONLINE :' + st.port);
+      srcBadge.className = 'pill ' + (killed ? 'err' : 'ok');
+
+      startBtn.disabled = false;
+      startBtn.className = 'sm';
+      startBtn.textContent = I18N[lang].restartGw;
+      stopBtn.disabled = false;
+      stopBtn.className = 'power-off';
+      stopBtn.textContent = I18N[lang].stopGw;
+    } else {
+      banner.className = 'status-banner off';
+      dot.className = 'dot';
+      bText.textContent = lang === 'zh' ? '已停止' : 'STOPPED';
+      bMeta.textContent = '127.0.0.1:' + st.port + (lang === 'zh' ? ' 未监听 · 点击右侧按钮开启' : ' offline');
+      srcBadge.textContent = 'OFFLINE';
+      srcBadge.className = 'pill muted';
+
+      startBtn.disabled = false;
+      startBtn.className = 'power-on';
+      startBtn.textContent = I18N[lang].startGw;
+      stopBtn.disabled = true;
+      stopBtn.className = 'danger';
+      stopBtn.textContent = I18N[lang].stopGw;
+    }
+
+    // Masked Passcode Secret Row
+    const secBox = $('gwSecretBox');
+    secBox.innerHTML = '';
+    if (st.passcode) {
+      const row = document.createElement('div');
+      row.className = 'kv-row';
+      const left = document.createElement('div');
+      left.className = 'kv-main';
+      const t = document.createElement('div');
+      t.className = 'kv-title';
+      t.textContent = lang === 'zh' ? 'OAuth 配对口令 (默认脱敏防截屏泄露)' : 'OAuth Consent Passcode (Masked)';
+      const sub = document.createElement('div');
+      sub.className = 'kv-sub';
+      sub.textContent = revealPasscode ? st.passcode : '••••••••••••';
+      left.appendChild(t);
+      left.appendChild(sub);
+      row.appendChild(left);
+
+      const right = document.createElement('div');
+      right.className = 'row';
+      const eyeBtn = document.createElement('button');
+      eyeBtn.type = 'button';
+      eyeBtn.className = 'sm';
+      eyeBtn.textContent = revealPasscode ? I18N[lang].hide : I18N[lang].show;
+      eyeBtn.addEventListener('click', () => {
+        revealPasscode = !revealPasscode;
+        renderGatewayState(lastGatewayState);
+      });
+      const cpBtn = document.createElement('button');
+      cpBtn.type = 'button';
+      cpBtn.className = 'sm';
+      cpBtn.textContent = I18N[lang].copy;
+      cpBtn.addEventListener('click', () => copyText(st.passcode));
+      right.appendChild(eyeBtn);
+      right.appendChild(cpBtn);
+
+      if (st.canAdminControl) {
+        const rotBtn = document.createElement('button');
+        rotBtn.type = 'button';
+        rotBtn.className = 'danger sm';
+        rotBtn.textContent = I18N[lang].rotate;
+        rotBtn.addEventListener('click', async () => {
+          rotBtn.disabled = true;
+          try {
+            const r = await api('/api/gateway/rotate-passcode', {
+              port: st.port,
+              revokeExisting: true,
+              clearClients: false,
+            });
+            showToast(lang === 'zh' ? '已生成新口令并吊销全部旧 Token' : 'Passcode rotated & old tokens revoked', 'ok');
+            if (r.passcode) {
+              $('gwPasscode').value = '';
+            }
+            await refreshGatewayOnly();
+          } catch (err) {
+            showToast(err.message, 'err');
+          } finally {
+            rotBtn.disabled = false;
+          }
+        });
+        right.appendChild(rotBtn);
       }
+      row.appendChild(right);
+      secBox.appendChild(row);
     }
 
-    const tb = $('tunnelBadge');
-    const ep = $('tunnelEndpoints');
-    ep.innerHTML = '';
+    // Tunnel ON/OFF State Machine UI
     const tun = st.tunnel || {};
-    if (tun.running && tun.publicUrl) {
-      tb.textContent = (tun.provider || 'HTTPS').toUpperCase() + ' LIVE';
-      tb.className = 'pill ok';
-      const healthRoutes = (st.health && Array.isArray(st.health.routes))
-        ? st.health.routes.filter(r => r !== '/mcp')
-        : ['/agent/mcp', '/browser/mcp'];
-      const labelMap = {
-        '/agent/mcp': 'Local Agent Bridge (Files + CLI)',
-        '/browser/mcp': 'Real Local Browser (CDP)',
-        '/desktop/mcp': 'Omni Desktop Control (GUI + OCR)',
-        '/gaussian/mcp': 'Gaussian 16 Quantum Chem MCP',
-      };
-      for (const r of healthRoutes) {
-        ep.appendChild(makeKvRow(labelMap[r] || ('Upstream MCP ' + r), tun.publicUrl + r, r));
-      }
-    } else if (tun.running) {
-      tb.textContent = 'CONNECTING...';
+    const tBanner = $('tunnelBanner');
+    const tDot = $('tunnelDot');
+    const tText = $('tunnelBannerText');
+    const tMeta = $('tunnelBannerMeta');
+    const tb = $('tunnelBadge');
+    const tStartBtn = $('startTunnelBtn');
+    const tStopBtn = $('stopTunnelBtn');
+
+    if (tunnelTransition === 'starting') {
+      tBanner.className = 'status-banner busy';
+      tDot.className = 'dot busy';
+      tText.textContent = lang === 'zh' ? '正在开启公网隧道...' : 'Starting tunnel...';
+      tMeta.textContent = $('tunnelProvider').value;
+      tb.textContent = 'STARTING';
       tb.className = 'pill warn';
+      tStartBtn.disabled = true;
+      tStopBtn.disabled = true;
+      tStartBtn.textContent = lang === 'zh' ? '开启中...' : 'Starting...';
+    } else if (tunnelTransition === 'stopping') {
+      tBanner.className = 'status-banner busy';
+      tDot.className = 'dot busy';
+      tText.textContent = lang === 'zh' ? '正在关闭公网隧道并校验...' : 'Stopping tunnel...';
+      tMeta.textContent = tun.publicUrl || '';
+      tb.textContent = 'STOPPING';
+      tb.className = 'pill warn';
+      tStartBtn.disabled = true;
+      tStopBtn.disabled = true;
+      tStopBtn.textContent = lang === 'zh' ? '关闭中...' : 'Stopping...';
+    } else if (tun.running && tun.publicUrl) {
+      tBanner.className = 'status-banner live';
+      tDot.className = 'dot live';
+      tText.textContent = (tun.provider || 'HTTPS').toUpperCase() + (tun.persistentBg ? ' · 后台常驻运行中' : ' · 运行中');
+      tMeta.textContent = tun.publicUrl + (st.online ? '' : (lang === 'zh' ? '  (⚠ 本地网关未启动)' : ' (Local gateway offline)'));
+      tb.textContent = 'LIVE';
+      tb.className = 'pill ok';
+      if (tun.provider === 'tailscale' || tun.provider === 'cloudflared') {
+        $('tunnelProvider').value = tun.provider;
+      }
+      tStartBtn.disabled = true;
+      tStartBtn.className = 'sm';
+      tStartBtn.textContent = I18N[lang].startTunnel;
+      tStopBtn.disabled = false;
+      tStopBtn.className = 'power-off';
+      tStopBtn.textContent = I18N[lang].stopTunnel;
+    } else {
+      tBanner.className = 'status-banner off';
+      tDot.className = 'dot';
+      tText.textContent = lang === 'zh' ? '公网隧道未开启' : 'TUNNEL OFF';
+      tMeta.textContent = lang === 'zh' ? '开启后手机/网页端 Gemini 即可通过公网 HTTPS 连接本机' : 'Start tunnel for remote Gemini/ChatGPT/Claude access';
+      tb.textContent = 'OFF';
+      tb.className = 'pill muted';
+      tStartBtn.disabled = false;
+      tStartBtn.className = 'power-on';
+      tStartBtn.textContent = I18N[lang].startTunnel;
+      tStopBtn.disabled = true;
+      tStopBtn.className = 'danger';
+      tStopBtn.textContent = I18N[lang].stopTunnel;
+    }
+
+    // Unified Route Control Matrix
+    renderRouteMatrix(st);
+  }
+
+  function renderRouteMatrix(st) {
+    const wrap = $('routeMatrix');
+    wrap.innerHTML = '';
+    const tun = st.tunnel || {};
+    const labelMap = {
+      '/agent/mcp': 'Local Agent Bridge (Files + CLI)',
+      '/browser/mcp': 'Real Local Browser (CDP)',
+      '/desktop/mcp': 'Omni Desktop Control (GUI + OCR)',
+      '/gaussian/mcp': 'Gaussian 16 Quantum Chem MCP',
+    };
+
+    const routeList = Array.isArray(st.routes) && st.routes.length > 0
+      ? st.routes
+      : ((st.health && Array.isArray(st.health.routes))
+          ? st.health.routes.filter(r => r !== '/mcp').map(r => ({
+              route: r,
+              label: labelMap[r] || ('Upstream MCP ' + r),
+              enabled: true,
+              leaseExpiresAt: null,
+              requestCount: 0,
+              errorCount: 0,
+              lastLatencyMs: null,
+            }))
+          : []);
+
+    if (routeList.length === 0) {
       const note = document.createElement('div');
       note.className = 'muted';
-      note.textContent = lang === 'zh' ? '隧道正在协商公网 HTTPS 域名，请稍候点击刷新...' : 'Negotiating public HTTPS URL...';
-      ep.appendChild(note);
-    } else {
-      tb.textContent = 'IDLE';
-      tb.className = 'pill warn';
+      note.textContent = lang === 'zh'
+        ? '网关启动后将在此显示所有 MCP 路由的实时健康状态与热开关。'
+        : 'Start the gateway to inspect and toggle mounted MCP routes.';
+      wrap.appendChild(note);
+      return;
+    }
+
+    for (const r of routeList) {
+      const row = document.createElement('div');
+      row.className = 'kv-row';
+      const left = document.createElement('div');
+      left.className = 'kv-main';
+
+      const title = document.createElement('div');
+      title.className = 'kv-title';
+      const rDot = document.createElement('span');
+      const isDegraded = r.upstreamStatus === 'degraded';
+      rDot.className = 'dot ' + (!r.enabled ? '' : (isDegraded ? 'err' : 'live'));
+      title.appendChild(rDot);
+      const tSpan = document.createElement('span');
+      tSpan.textContent = r.label || labelMap[r.route] || r.route;
+      title.appendChild(tSpan);
+
+      if (r.leaseExpiresAt && r.enabled) {
+        const remMin = Math.max(1, Math.ceil((r.leaseExpiresAt - Date.now()) / 60000));
+        const lp = document.createElement('span');
+        lp.className = 'pill warn';
+        lp.textContent = (lang === 'zh' ? '租约剩 ' : 'Lease ') + remMin + 'm';
+        title.appendChild(lp);
+      }
+      if (isDegraded) {
+        const dp = document.createElement('span');
+        dp.className = 'pill err';
+        dp.textContent = 'DEGRADED';
+        title.appendChild(dp);
+      }
+
+      const sub = document.createElement('div');
+      sub.className = 'kv-sub';
+      const fullUrl = tun.publicUrl ? (tun.publicUrl + r.route) : ('http://127.0.0.1:' + st.port + r.route);
+      const metrics = [];
+      if (r.requestCount > 0) metrics.push(r.requestCount + ' req');
+      if (typeof r.lastLatencyMs === 'number') metrics.push(r.lastLatencyMs + 'ms');
+      sub.textContent = fullUrl + (metrics.length ? ('  ·  ' + metrics.join(' / ')) : '');
+
+      left.appendChild(title);
+      left.appendChild(sub);
+      row.appendChild(left);
+
+      const right = document.createElement('div');
+      right.className = 'row';
+
+      if (st.canAdminControl) {
+        const togBtn = document.createElement('button');
+        togBtn.type = 'button';
+        togBtn.className = r.enabled ? 'toggle-on' : 'toggle-off';
+        togBtn.textContent = r.enabled ? (lang === 'zh' ? '已开启' : 'ON') : (lang === 'zh' ? '已关闭' : 'OFF');
+        togBtn.addEventListener('click', async () => {
+          togBtn.disabled = true;
+          try {
+            await api('/api/gateway/route/toggle', { port: st.port, route: r.route, enabled: !r.enabled });
+            showToast(r.route + (r.enabled ? ' 已关闭' : ' 已开启'), r.enabled ? 'warn' : 'ok');
+            await refreshGatewayOnly();
+          } catch (err) {
+            showToast(err.message, 'err');
+          } finally {
+            togBtn.disabled = false;
+          }
+        });
+        right.appendChild(togBtn);
+
+        if (r.route === '/desktop/mcp') {
+          const leaseBtn = document.createElement('button');
+          leaseBtn.type = 'button';
+          leaseBtn.className = 'sm';
+          leaseBtn.textContent = lang === 'zh' ? '30m租约' : '30m';
+          leaseBtn.title = lang === 'zh' ? '临时开启 30 分钟后自动关闭' : 'Enable for 30 minutes then auto-close';
+          leaseBtn.addEventListener('click', async () => {
+            leaseBtn.disabled = true;
+            try {
+              await api('/api/gateway/route/toggle', { port: st.port, route: r.route, enabled: true, leaseMinutes: 30 });
+              showToast('/desktop/mcp 已开启 30 分钟限时租约', 'ok');
+              await refreshGatewayOnly();
+            } catch (err) {
+              showToast(err.message, 'err');
+            } finally {
+              leaseBtn.disabled = false;
+            }
+          });
+          right.appendChild(leaseBtn);
+        }
+
+        if (isDegraded) {
+          const rsBtn = document.createElement('button');
+          rsBtn.type = 'button';
+          rsBtn.className = 'sm';
+          rsBtn.textContent = lang === 'zh' ? '重启' : 'Restart';
+          rsBtn.addEventListener('click', async () => {
+            rsBtn.disabled = true;
+            try {
+              await api('/api/gateway/upstream/restart', { port: st.port, route: r.route });
+              showToast(r.route + ' 已重新拉起', 'ok');
+              await refreshGatewayOnly();
+            } catch (err) {
+              showToast(err.message, 'err');
+            } finally {
+              rsBtn.disabled = false;
+            }
+          });
+          right.appendChild(rsBtn);
+        }
+      }
+
+      const cpBtn = document.createElement('button');
+      cpBtn.type = 'button';
+      cpBtn.className = 'sm';
+      cpBtn.textContent = I18N[lang].copy;
+      cpBtn.addEventListener('click', () => copyText(fullUrl));
+      right.appendChild(cpBtn);
+
+      row.appendChild(right);
+      wrap.appendChild(row);
+    }
+  }
+
+  async function refreshSessions() {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    const listEl = $('sessionsList');
+    try {
+      const res = await api('/api/gateway/sessions', { port });
+      const sessions = res.sessions || [];
+      $('sessionsDrawerCount').textContent = String(sessions.length);
+      if (!res.available) {
+        listEl.textContent = lang === 'zh' ? '网关未运行或为旧版本，重启网关后即可管理已配对会话。' : 'Gateway admin API unavailable.';
+        return;
+      }
+      if (sessions.length === 0) {
+        listEl.textContent = lang === 'zh' ? '暂无已配对云端客户端。' : 'No paired cloud clients.';
+        return;
+      }
+      listEl.innerHTML = '';
+      for (const s of sessions) {
+        const row = document.createElement('div');
+        row.className = 'kv-row';
+        const left = document.createElement('div');
+        left.className = 'kv-main';
+        const t = document.createElement('div');
+        t.className = 'kv-title';
+        t.textContent = (s.clientName || 'MCP Client') + ' (' + String(s.clientId || '').slice(0, 14) + '…)';
+        const sub = document.createElement('div');
+        sub.className = 'kv-sub';
+        const lastDate = s.lastUsedAt ? new Date(s.lastUsedAt * 1000).toLocaleString() : '-';
+        sub.textContent = (s.hasActiveRefreshToken ? 'ACTIVE' : 'EXPIRED') + ' · ' + lastDate;
+        left.appendChild(t);
+        left.appendChild(sub);
+        row.appendChild(left);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'danger sm';
+        btn.textContent = lang === 'zh' ? '吊销' : 'Revoke';
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          try {
+            await api('/api/gateway/revoke', { port, clientId: s.clientId });
+            showToast(lang === 'zh' ? '已吊销该客户端会话' : 'Client revoked', 'warn');
+            await refreshSessions();
+            await refreshGatewayOnly();
+          } catch (err) {
+            showToast(err.message, 'err');
+          } finally {
+            btn.disabled = false;
+          }
+        });
+        row.appendChild(btn);
+        listEl.appendChild(row);
+      }
+    } catch (err) {
+      listEl.textContent = err.message;
+    }
+  }
+
+  async function refreshAudit() {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    const listEl = $('auditList');
+    try {
+      const res = await api('/api/gateway/audit', { port, limit: 30 });
+      const events = res.events || [];
+      $('auditDrawerCount').textContent = String(events.length);
+      if (!res.available) {
+        listEl.textContent = lang === 'zh' ? '网关未运行或为旧版本。' : 'Gateway admin API unavailable.';
+        return;
+      }
+      if (events.length === 0) {
+        listEl.textContent = lang === 'zh' ? '暂无最近调用记录。' : 'No recent audit events.';
+        return;
+      }
+      listEl.innerHTML = '';
+      for (const ev of events) {
+        const line = document.createElement('div');
+        line.className = 'audit-line';
+        const left = document.createElement('span');
+        const hhmmss = String(ev.ts || '').slice(11, 19);
+        const what = ev.toolName || ev.rpcMethod || ev.method;
+        left.textContent = hhmmss + ' ' + ev.route + ' · ' + what;
+        const right = document.createElement('span');
+        right.className = 'pill ' + (ev.outcome === 'ok' || ev.outcome === 'admin' ? 'ok' : (ev.outcome === 'route_disabled' ? 'warn' : 'err'));
+        right.textContent = ev.status + ' · ' + ev.durationMs + 'ms';
+        line.appendChild(left);
+        line.appendChild(right);
+        listEl.appendChild(line);
+      }
+    } catch (err) {
+      listEl.textContent = err.message;
+    }
+  }
+
+  async function refreshGatewayOnly() {
+    if (gwTransition || tunnelTransition) return;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      const gw = await api('/api/gateway/status', { port });
+      renderGatewayState(gw);
+      if ($('sessionsDrawer').open) void refreshSessions();
+      if ($('auditDrawer').open) void refreshAudit();
+    } catch {
+      // silent during background heartbeat
     }
   }
 
@@ -725,6 +1378,8 @@ export function createSidecarHtml() {
       renderGatewayState(gw);
       renderBrowserState(cdp);
       renderTools(tools.tools || []);
+      if ($('sessionsDrawer').open) void refreshSessions();
+      if ($('auditDrawer').open) void refreshAudit();
     } catch (err) {
       $('healthBadge').textContent = 'ERROR';
       $('healthBadge').className = 'pill err';
@@ -824,6 +1479,7 @@ export function createSidecarHtml() {
       if (dict[k]) el.textContent = dict[k];
     });
     renderWorkflows();
+    if (lastGatewayState) renderGatewayState(lastGatewayState);
   }
 
   document.querySelectorAll('.tab').forEach(btn => {
@@ -842,9 +1498,78 @@ export function createSidecarHtml() {
   });
   $('refreshBtn').addEventListener('click', () => { void refreshAll(); });
 
-  $('startGwBtn').addEventListener('click', async () => {
-    const btn = $('startGwBtn');
+  $('toggleInputPassBtn').addEventListener('click', () => {
+    const inp = $('gwPasscode');
+    const isHidden = inp.type === 'password';
+    inp.type = isHidden ? 'text' : 'password';
+    $('toggleInputPassBtn').textContent = isHidden ? I18N[lang].hide : I18N[lang].show;
+  });
+
+  $('sessionsDrawer').addEventListener('toggle', () => {
+    if ($('sessionsDrawer').open) void refreshSessions();
+  });
+  $('auditDrawer').addEventListener('toggle', () => {
+    if ($('auditDrawer').open) void refreshAudit();
+  });
+  $('refreshSessionsBtn').addEventListener('click', () => { void refreshSessions(); });
+  $('refreshAuditBtn').addEventListener('click', () => { void refreshAudit(); });
+
+  $('revokeAllBtn').addEventListener('click', async () => {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    try {
+      await api('/api/gateway/revoke', { port, all: true, clearClients: false });
+      showToast(lang === 'zh' ? '已吊销全部活跃 Token' : 'All active tokens revoked', 'warn');
+      await refreshSessions();
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  $('cleanAllClientsBtn').addEventListener('click', async () => {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    try {
+      await api('/api/gateway/revoke', { port, all: true, clearClients: true });
+      showToast(lang === 'zh' ? '已清空全部历史客户端与 Token' : 'Cleared all clients & tokens', 'warn');
+      await refreshSessions();
+      await refreshGatewayOnly();
+    } catch (err) {
+      showToast(err.message, 'err');
+    }
+  });
+
+  // Two-click Global Emergency Kill Switch
+  $('killSwitchBtn').addEventListener('click', async () => {
+    const btn = $('killSwitchBtn');
+    if (!btn.classList.contains('armed')) {
+      btn.classList.add('armed');
+      btn.textContent = I18N[lang].killConfirm;
+      clearTimeout(killArmedTimer);
+      killArmedTimer = setTimeout(() => {
+        btn.classList.remove('armed');
+        btn.textContent = I18N[lang].killSwitch;
+      }, 5000);
+      return;
+    }
+    clearTimeout(killArmedTimer);
+    btn.classList.remove('armed');
+    btn.textContent = I18N[lang].killSwitch;
     btn.disabled = true;
+    try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/kill-switch', { port, active: true, stopTunnel: true, revokeSessions: true, stopTasks: true });
+      showToast(lang === 'zh' ? '紧急熔断已触发：已断公网隧道、拦截全部路由、吊销 Token 并停止后台任务' : 'Kill switch triggered', 'err');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('startGwBtn').addEventListener('click', async () => {
+    gwTransition = 'starting';
+    if (lastGatewayState) renderGatewayState(lastGatewayState);
     try {
       const oauthClients = [];
       if ($('ocGemini').checked) oauthClients.push('gemini');
@@ -856,56 +1581,64 @@ export function createSidecarHtml() {
         passcode: $('gwPasscode').value.trim(),
         oauthClients,
       });
-      if (res.passcode && !$('gwPasscode').value.trim()) {
-        $('gwPasscode').value = res.passcode;
-      }
-      showToast((lang === 'zh' ? 'OAuth 2.1 网关已启动 :' : 'Gateway live on :') + res.port, 'ok');
-      await refreshAll();
+      showToast((lang === 'zh' ? 'OAuth 2.1 网关已运行 :' : 'Gateway live on :') + res.port, 'ok');
     } catch (err) {
       showToast(err.message, 'err');
     } finally {
-      btn.disabled = false;
+      gwTransition = null;
+      await refreshAll();
     }
   });
 
   $('stopGwBtn').addEventListener('click', async () => {
+    gwTransition = 'stopping';
+    if (lastGatewayState) renderGatewayState(lastGatewayState);
     try {
-      await api('/api/gateway/stop');
-      showToast(lang === 'zh' ? '网关已停止' : 'Gateway stopped', 'warn');
-      await refreshAll();
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/gateway/stop', { port });
+      showToast(lang === 'zh' ? '网关已真实停止并释放端口' : 'Gateway stopped & port verified free', 'warn');
     } catch (err) {
       showToast(err.message, 'err');
+    } finally {
+      gwTransition = null;
+      await refreshAll();
     }
   });
 
   $('startTunnelBtn').addEventListener('click', async () => {
-    const btn = $('startTunnelBtn');
-    btn.disabled = true;
+    tunnelTransition = 'starting';
+    if (lastGatewayState) renderGatewayState(lastGatewayState);
     try {
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
       const res = await api('/api/tunnel/start', {
         provider: $('tunnelProvider').value,
-        port: Number.parseInt($('gwPort').value || '8768', 10),
+        port,
       });
       if (res.publicUrl) {
         showToast((lang === 'zh' ? '公网隧道已就绪: ' : 'Tunnel ready: ') + res.publicUrl, 'ok');
       } else {
-        showToast(lang === 'zh' ? '隧道已启动，请稍候点刷新查看公网 URL' : 'Tunnel started, refresh shortly', 'warn');
+        showToast(lang === 'zh' ? '隧道已启动，正在等待公网域名...' : 'Tunnel started, waiting for URL', 'warn');
       }
-      await refreshAll();
     } catch (err) {
       showToast(err.message, 'err');
     } finally {
-      btn.disabled = false;
+      tunnelTransition = null;
+      await refreshAll();
     }
   });
 
   $('stopTunnelBtn').addEventListener('click', async () => {
+    tunnelTransition = 'stopping';
+    if (lastGatewayState) renderGatewayState(lastGatewayState);
     try {
-      await api('/api/tunnel/stop');
-      showToast(lang === 'zh' ? '公网隧道已关闭' : 'Tunnel stopped', 'warn');
-      await refreshAll();
+      const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+      await api('/api/tunnel/stop', { port });
+      showToast(lang === 'zh' ? '公网隧道已真实关闭' : 'Tunnel stopped & verified off', 'warn');
     } catch (err) {
       showToast(err.message, 'err');
+    } finally {
+      tunnelTransition = null;
+      await refreshAll();
     }
   });
 
@@ -932,7 +1665,7 @@ export function createSidecarHtml() {
     const passcode = $('gwPasscode').value.trim() || (lastGatewayState && lastGatewayState.passcode) || '';
     const appName = $('devAppName').value.trim();
     if (!mcpUrl) {
-      showToast(lang === 'zh' ? '请先启动网关并确认公网 HTTPS 隧道在线' : 'Start gateway and public HTTPS tunnel first', 'warn');
+      showToast(lang === 'zh' ? '请先开启网关并确认公网 HTTPS 隧道在线' : 'Start gateway and public HTTPS tunnel first', 'warn');
       return;
     }
     btn.disabled = true;
@@ -1026,6 +1759,13 @@ export function createSidecarHtml() {
       btn.disabled = false;
     }
   });
+
+  // 4-second visibility-aware smart heartbeat so ON/OFF status never goes stale
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && !gwTransition && !tunnelTransition) {
+      void refreshGatewayOnly();
+    }
+  }, 4000);
 
   applyLang();
   void refreshAll();

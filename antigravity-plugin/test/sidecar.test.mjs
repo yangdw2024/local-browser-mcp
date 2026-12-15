@@ -280,4 +280,14 @@ test('startServer enforces POST-only 405 and token auth with mock or real sideca
   assert.equal(toolsBody.ok, true);
   assert.ok(Array.isArray(toolsBody.tools));
   assert.ok(toolsBody.tools.some(x => x.name === 'node' && x.available === true));
+
+  // v0.13.0 UI contains explicit ON/OFF status banners, masked passcode input, route matrix, and Kill Switch
+  const html = createSidecarHtml();
+  assert.match(html, /id="gwBanner"/);
+  assert.match(html, /id="tunnelBanner"/);
+  assert.match(html, /id="killSwitchBtn"/);
+  assert.match(html, /id="routeMatrix"/);
+  assert.match(html, /id="gwPasscode" type="password"/);
+  assert.match(html, /id="sessionsDrawer"/);
+  assert.match(html, /id="auditDrawer"/);
 });

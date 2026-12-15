@@ -146,7 +146,7 @@ export interface HttpAuthConfig {
   publicUrl?: string;
   /** Static Bearer token when mode === "bearer" */
   bearerToken?: string;
-  /** Local browser-consent passcode when mode === "oauth" (auto-generated if omitted) */
+  /** Local browser-consent passcode when mode === "oauth" (auto-generated or loaded from secret store if omitted) */
   oauthPasscode?: string;
   /** Optional pre-registered manual OAuth client_id (for Gemini manual OAuth settings) */
   oauthClientId?: string;
@@ -154,6 +154,18 @@ export interface HttpAuthConfig {
   oauthClientSecret?: string;
   /** File path to persist OAuth 2.1 clients/tokens across restarts (default: ~/.local-browser-mcp/oauth-state.json; set "memory" to disable) */
   oauthStatePath?: string;
+  /** File path to persist local consent passcode across restarts (default: ~/.local-browser-mcp/gateway-secret.json; set "memory" to disable) */
+  oauthSecretPath?: string;
+  /** OAuth 2.1 access token TTL in seconds (default: 43200 = 12h; range: 300..86400) */
+  accessTokenTtlSec?: number;
+  /** OAuth 2.1 sliding refresh token TTL in seconds (default: 7776000 = 90d; range: 3600..31536000) */
+  refreshTokenTtlSec?: number;
+  /** Grace window in seconds for idempotent replay of an immediately-rotated refresh_token (default: 120) */
+  refreshGraceSec?: number;
+  /** Max consecutive failed consent passcode attempts before temporary lockout (default: 5) */
+  maxConsentFailures?: number;
+  /** Lockout duration in seconds after exceeding maxConsentFailures (default: 900 = 15m) */
+  lockoutWindowSec?: number;
   /** Additional trusted OAuth redirect URI prefixes beyond Google Gemini & localhost */
   allowedRedirectPrefixes?: string[];
   /** Cloudflare Access Application Audience (AUD) tag when mode === "cloudflare-access" */
@@ -181,6 +193,12 @@ export interface GatewayUpstreamConfig {
   instructions?: string;
   /** Enable or disable this upstream without deleting config */
   enabled?: boolean;
+  /** Optional initial runtime enabled state (allows mounting a route disabled until toggled on via admin API) */
+  defaultEnabled?: boolean;
+  /** Optional timed lease duration in minutes when enabled on demand (e.g. 30 for /desktop/mcp) */
+  leaseMinutes?: number;
+  /** Per-request timeout in ms for upstream stdio MCP calls (default: 60000) */
+  requestTimeoutMs?: number;
 }
 
 export interface GatewayConfig {
@@ -188,12 +206,20 @@ export interface GatewayConfig {
   host: string;
   publicUrl?: string;
   auth: HttpAuthConfig;
-  /** Mount built-in local-browser-mcp at /browser/mcp and /mcp (default: true) */
+  /** Mount built-in local-browser-mcp at /browser/mcp (default: true) */
   mountBrowser?: boolean;
   /** Opt-in: mount built-in sandboxed Local Workspace Executor & Async Agent Bridge at /agent/mcp */
   mountAgent?: boolean;
   /** Workspace root directory confined for /agent/mcp (default: process.cwd()) */
   agentWorkspace?: string;
+  /** Expose legacy /mcp root alias in /health routes list (default: false; /mcp still routes when mountBrowser is true) */
+  legacyRootAlias?: boolean;
+  /** Enable loopback-only /_admin/* control API and gateway.pid file (default: true) */
+  adminControl?: boolean;
+  /** Optional custom path for gateway.pid (set "none" to disable PID file in tests) */
+  pidFilePath?: string;
+  /** Optional custom path for structured audit.jsonl (set "memory" to disable disk audit in tests) */
+  auditLogPath?: string;
   /** Additional local stdio MCP servers routed by path /<route>/mcp */
   upstreams: GatewayUpstreamConfig[];
 }

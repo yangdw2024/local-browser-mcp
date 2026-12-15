@@ -500,3 +500,228 @@ await s.connect(new StdioServerTransport());
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("OAuth 2.1 v0.13.0: idempotent refresh grace window, brute-force lockout, loopback /_admin/*, route toggle & kill switch", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-v013-gw-"));
+  const statePath = path.join(tmpDir, "oauth-state.json");
+  const secretPath = path.join(tmpDir, "gateway-secret.json");
+  const auditPath = path.join(tmpDir, "audit.jsonl");
+
+  const gw = await startMcpGateway({
+    host: "127.0.0.1",
+    port: 0,
+    mountBrowser: true,
+    mountAgent: true,
+    agentWorkspace: tmpDir,
+    auditLogPath: auditPath,
+    auth: {
+      mode: "oauth",
+      oauthPasscode: "initial-pass-013",
+      oauthStatePath: statePath,
+      oauthSecretPath: secretPath,
+      accessTokenTtlSec: 43200,
+      refreshGraceSec: 120,
+      maxConsentFailures: 3,
+      lockoutWindowSec: 60,
+    },
+    upstreams: [],
+  });
+
+  try {
+    // 1. Dynamic client registration
+    const regRes = await fetch(`${gw.url}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Stability Test",
+        redirect_uris: ["http://127.0.0.1:6274/cb"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { client_id: clientId } = (await regRes.json()) as { client_id: string };
+
+    // 2. PKCE authorize + brute-force lockout on 3rd wrong passcode
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const challenge = computePkceS256(verifier);
+    const authGet = await fetch(
+      `${gw.url}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent("http://127.0.0.1:6274/cb")}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=s1`
+    );
+    assert.equal(authGet.status, 200);
+    const html = await authGet.text();
+    const formTokenMatch = /name="form_token"\s+value="([^"]+)"/.exec(html);
+    assert.ok(formTokenMatch);
+    const formToken = formTokenMatch[1];
+
+    const bad1 = await fetch(`${gw.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ form_token: formToken, passcode: "wrong-1", decision: "approve" }),
+    });
+    assert.equal(bad1.status, 403);
+    const bad2 = await fetch(`${gw.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ form_token: formToken, passcode: "wrong-2", decision: "approve" }),
+    });
+    assert.equal(bad2.status, 403);
+    const bad3 = await fetch(`${gw.url}/oauth/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+      body: new URLSearchParams({ form_token: formToken, passcode: "wrong-3", decision: "approve" }),
+    });
+    assert.equal(bad3.status, 429);
+
+    // Rotate passcode via loopback /_admin/* (clears lockout)
+    // First confirm /_admin/* rejects proxied requests (X-Forwarded-For) with 404
+    const forgedProxy = await fetch(`${gw.url}/_admin/status`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-gateway-admin-token": gw.adminToken,
+        "x-forwarded-for": "1.2.3.4",
+      },
+      body: "{}",
+    });
+    assert.equal(forgedProxy.status, 404);
+
+    // Reject missing admin token with 401
+    const unauthAdmin = await fetch(`${gw.url}/_admin/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(unauthAdmin.status, 401);
+
+    const rotRes = await fetch(`${gw.url}/_admin/auth/rotate-passcode`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-admin-token": gw.adminToken },
+      body: JSON.stringify({ newPasscode: "rotated-pass-013", revokeExisting: false }),
+    });
+    assert.equal(rotRes.status, 200);
+
+    // 3. Complete valid authorize with rotated passcode
+    const goodAuth = await fetch(`${gw.url}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ form_token: formToken, passcode: "rotated-pass-013", decision: "approve" }),
+    });
+    assert.equal(goodAuth.status, 302);
+    const loc = new URL(goodAuth.headers.get("location") ?? "");
+    const code = loc.searchParams.get("code") ?? "";
+    assert.ok(code);
+
+    const tokRes = await fetch(`${gw.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        client_id: clientId,
+        redirect_uri: "http://127.0.0.1:6274/cb",
+        code,
+        code_verifier: verifier,
+      }),
+    });
+    assert.equal(tokRes.status, 200);
+    const tok1 = (await tokRes.json()) as { access_token: string; refresh_token: string; expires_in: number };
+    assert.equal(tok1.expires_in, 43200);
+
+    // 4. Refresh token rotation + idempotent replay within 120s grace window!
+    const ref1 = await fetch(`${gw.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: tok1.refresh_token,
+      }),
+    });
+    assert.equal(ref1.status, 200);
+    const tok2 = (await ref1.json()) as { access_token: string; refresh_token: string };
+    assert.notEqual(tok2.refresh_token, tok1.refresh_token);
+
+    // Replaying tok1.refresh_token within 120s MUST succeed idempotently instead of returning 400!
+    const refRetry = await fetch(`${gw.url}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: tok1.refresh_token,
+      }),
+    });
+    assert.equal(refRetry.status, 200);
+    const tok2Retry = (await refRetry.json()) as { access_token: string; refresh_token: string };
+    assert.equal(tok2Retry.access_token, tok2.access_token);
+    assert.equal(tok2Retry.refresh_token, tok2.refresh_token);
+
+    // 5. Per-route hot toggle: disable /agent/mcp -> 503, re-enable -> 200
+    const offRes = await fetch(`${gw.url}/_admin/route/toggle`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-admin-token": gw.adminToken },
+      body: JSON.stringify({ route: "/agent/mcp", enabled: false }),
+    });
+    assert.equal(offRes.status, 200);
+
+    const blockedCall = await fetch(`${gw.url}/agent/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tok2.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    assert.equal(blockedCall.status, 503);
+
+    await fetch(`${gw.url}/_admin/route/toggle`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-admin-token": gw.adminToken },
+      body: JSON.stringify({ route: "/agent/mcp", enabled: true, leaseMinutes: 30 }),
+    });
+
+    const okCall = await fetch(`${gw.url}/agent/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tok2.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    assert.equal(okCall.status, 200);
+
+    // 6. Kill Switch revokes tokens and blocks all routes
+    const killRes = await fetch(`${gw.url}/_admin/kill-switch`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-admin-token": gw.adminToken },
+      body: JSON.stringify({ active: true }),
+    });
+    assert.equal(killRes.status, 200);
+
+    const postKillCall = await fetch(`${gw.url}/agent/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: `Bearer ${tok2.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+    });
+    assert.equal(postKillCall.status, 401);
+
+    // 7. Audit stream captured events
+    const auditRes = await fetch(`${gw.url}/_admin/audit/recent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gateway-admin-token": gw.adminToken },
+      body: JSON.stringify({ limit: 20 }),
+    });
+    assert.equal(auditRes.status, 200);
+    const auditJson = (await auditRes.json()) as { events: Array<{ route: string; outcome: string }> };
+    assert.ok(auditJson.events.length >= 3);
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

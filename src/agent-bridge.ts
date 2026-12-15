@@ -63,14 +63,54 @@ const SENSITIVE_FILE_PATTERNS: RegExp[] = [
   /\.pfx$/i,
   /^id_(?:rsa|ed25519|ecdsa)$/i,
   /credentials\.json$/i,
+  /^\.npmrc$/i,
+  /^\.pypirc$/i,
+  /^gateway-secret\.json$/i,
+  /^oauth-state\.json$/i,
 ];
+
+const SENSITIVE_REL_PATH_PATTERNS: RegExp[] = [
+  /(?:^|\/)\.git\/hooks(?:\/|$)/i,
+  /(?:^|\/)\.git\/config$/i,
+];
+
+const DEFAULT_IGNORE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".npm-cache",
+  "dist",
+  "dist-test",
+  "target",
+  "build_target",
+  "__pycache__",
+  ".venv",
+  "venv",
+  ".next",
+  "out",
+  "coverage",
+]);
+
+const DEFAULT_IGNORE_EXTS = new Set([
+  ".rwf",
+  ".chk",
+  ".d2e",
+  ".int",
+  ".scr",
+  ".cub",
+  ".cube",
+  ".trr",
+  ".xtc",
+  ".edr",
+  ".tng",
+]);
 
 const AGENT_BRIDGE_INSTRUCTIONS = [
   "local-agent-bridge exposes a sandboxed local workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, shell) on the user's machine.",
   "Control-plane guidelines:",
-  "1. Prefer direct zero-LLM-cost deterministic tools (local_list_files, local_read_file, local_write_file, local_run_command) for file inspection, small edits, git operations, and running tests—this spends 0 local LLM tokens.",
-  "2. Use agent_dispatch_task ONLY for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent (codex/claude/dsh/agy/gemini/opencode) adds real value. It returns immediately with a task_id; poll with agent_task_status and read details with agent_read_logs.",
-  "3. All file and command paths are strictly confined to the configured workspace root.",
+  "1. Prefer direct zero-LLM-cost deterministic tools (local_list_files, local_search_text, local_git_inspect, local_read_file, local_edit_file, local_write_file, local_run_command) for file inspection, surgical edits, git review, and running tests—this spends 0 local LLM tokens.",
+  "2. Prefer local_edit_file over local_write_file for targeted patches to existing files, and prefer read-only local_search_text / local_git_inspect over local_run_command for code search and git status/diff.",
+  "3. Use agent_dispatch_task ONLY for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent (codex/claude/dsh/agy/gemini/opencode) adds real value. It returns immediately with a task_id; poll with agent_task_status and read details with agent_read_logs.",
+  "4. All file and command paths are strictly confined to the configured workspace root.",
 ].join("\n");
 
 const READ_ONLY_LOCAL = {
@@ -102,9 +142,75 @@ function errResult(err: unknown) {
 }
 
 export function isSensitiveFilename(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/");
+  if (SENSITIVE_REL_PATH_PATTERNS.some((re) => re.test(normalized))) {
+    return true;
+  }
   const base = path.basename(filePath);
   if (base.toLowerCase() === ".env.example") return false;
   return SENSITIVE_FILE_PATTERNS.some((re) => re.test(base));
+}
+
+function isWindowsAppStub(exePath: string): boolean {
+  return process.platform === "win32" && /\\microsoft\\windowsapps\\/i.test(exePath);
+}
+
+function killTaskTree(child: ChildProcess | undefined): void {
+  if (!child) return;
+  const pid = child.pid;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // ignore
+  }
+  if (process.platform === "win32" && pid && pid > 0) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.unref();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function loadSimpleGitignoreMatcher(workspaceRoot: string): (relPosix: string, isDir: boolean) => boolean {
+  const giPath = path.join(workspaceRoot, ".gitignore");
+  if (!fs.existsSync(giPath)) return () => false;
+  let lines: string[] = [];
+  try {
+    lines = fs
+      .readFileSync(giPath, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith("#") && !l.startsWith("!"));
+  } catch {
+    return () => false;
+  }
+  const rules: Array<{ dirOnly: boolean; anchored: boolean; re: RegExp }> = [];
+  for (const raw of lines.slice(0, 200)) {
+    const dirOnly = raw.endsWith("/");
+    const anchored = raw.startsWith("/");
+    const clean = raw.replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!clean) continue;
+    const escaped = clean
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*\*/g, "___GLOBSTAR___")
+      .replace(/\*/g, "[^/]*")
+      .replace(/___GLOBSTAR___/g, ".*")
+      .replace(/\?/g, "[^/]");
+    const re = anchored ? new RegExp(`^${escaped}(?:$|/)`) : new RegExp(`(?:^|/)${escaped}(?:$|/)`);
+    rules.push({ dirOnly, anchored, re });
+  }
+  return (relPosix: string, isDir: boolean) => {
+    for (const r of rules) {
+      if (r.dirOnly && !isDir) continue;
+      if (r.re.test(relPosix)) return true;
+    }
+    return false;
+  };
 }
 
 /**
@@ -183,8 +289,15 @@ export function detectLocalCliTools(): DetectedCliTool[] {
         windowsHide: true,
       });
       if (res.status === 0 && res.stdout.trim()) {
-        const firstLine = res.stdout.trim().split(/\r?\n/)[0].trim();
-        return { name, available: true, path: firstLine };
+        const lines = res.stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const realPath = lines.find((l) => !isWindowsAppStub(l));
+        if (realPath) {
+          return { name, available: true, path: realPath };
+        }
       }
     } catch {
       // ignore probe errors
@@ -322,7 +435,7 @@ export class LocalAgentBridgeManager {
     };
   }
 
-  listFiles(opts: { subpath?: string; maxDepth?: number; maxEntries?: number } = {}): {
+  listFiles(opts: { subpath?: string; maxDepth?: number; maxEntries?: number; includeIgnored?: boolean } = {}): {
     root: string;
     entries: Array<{ path: string; type: "file" | "dir"; sizeBytes?: number }>;
     truncated: boolean;
@@ -336,7 +449,8 @@ export class LocalAgentBridgeManager {
 
     const maxDepth = Math.min(Math.max(opts.maxDepth ?? 3, 1), 6);
     const maxEntries = Math.min(Math.max(opts.maxEntries ?? 200, 1), 1000);
-    const IGNORE_DIRS = new Set(["node_modules", ".git", ".npm-cache", "dist", "target", "__pycache__"]);
+    const includeIgnored = Boolean(opts.includeIgnored);
+    const isGitIgnored = includeIgnored ? () => false : loadSimpleGitignoreMatcher(this.workspaceRoot);
     const entries: Array<{ path: string; type: "file" | "dir"; sizeBytes?: number }> = [];
     let truncated = false;
 
@@ -356,14 +470,18 @@ export class LocalAgentBridgeManager {
           truncated = true;
           return;
         }
-        if (item.isDirectory() && IGNORE_DIRS.has(item.name)) continue;
+        if (item.isDirectory() && item.name === ".git") continue;
+        if (!includeIgnored && item.isDirectory() && DEFAULT_IGNORE_DIRS.has(item.name)) continue;
         const full = path.join(dir, item.name);
-        if (!this.allowSensitiveFiles && !item.isDirectory() && isSensitiveFilename(full)) continue;
+        if (!this.allowSensitiveFiles && isSensitiveFilename(full)) continue;
         const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+        if (!includeIgnored && isGitIgnored(rel, item.isDirectory())) continue;
         if (item.isDirectory()) {
           entries.push({ path: rel, type: "dir" });
           if (depth < maxDepth) walk(full, depth + 1);
         } else if (item.isFile()) {
+          const ext = path.extname(item.name).toLowerCase();
+          if (!includeIgnored && DEFAULT_IGNORE_EXTS.has(ext)) continue;
           let sizeBytes: number | undefined;
           try {
             sizeBytes = fs.statSync(full).size;
@@ -429,6 +547,304 @@ export class LocalAgentBridgeManager {
     return {
       path: path.relative(this.workspaceRoot, resolved).replace(/\\/g, "/"),
       bytesWritten: Buffer.byteLength(opts.content, "utf8"),
+    };
+  }
+
+  editFile(opts: {
+    filePath: string;
+    oldText: string;
+    newText: string;
+    replaceAll?: boolean;
+  }): {
+    path: string;
+    replacements: number;
+    bytesWritten: number;
+    diffPreview: string;
+  } {
+    if (!opts.oldText) {
+      throw new Error("old_text must be a non-empty string.");
+    }
+    const resolved = resolveConfinedPath(this.workspaceRoot, opts.filePath, {
+      allowSensitiveFiles: this.allowSensitiveFiles,
+    });
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`File not found: ${opts.filePath}`);
+    }
+    const stat = fs.statSync(resolved);
+    if (stat.size > 2 * 1024 * 1024) {
+      throw new Error(`File "${opts.filePath}" exceeds 2 MB safety limit.`);
+    }
+    const original = fs.readFileSync(resolved, "utf8");
+    const parts = original.split(opts.oldText);
+    const matchCount = parts.length - 1;
+    if (matchCount === 0) {
+      throw new Error(`old_text not found in "${opts.filePath}". Read the file first to confirm exact whitespace.`);
+    }
+    if (matchCount > 1 && !opts.replaceAll) {
+      throw new Error(
+        `old_text matched ${matchCount} occurrences in "${opts.filePath}". Provide more surrounding context or pass replace_all: true.`
+      );
+    }
+
+    const updated = opts.replaceAll
+      ? parts.join(opts.newText)
+      : original.slice(0, original.indexOf(opts.oldText)) +
+        opts.newText +
+        original.slice(original.indexOf(opts.oldText) + opts.oldText.length);
+    const replacements = opts.replaceAll ? matchCount : 1;
+
+    fs.writeFileSync(resolved, updated, "utf8");
+    const relPath = path.relative(this.workspaceRoot, resolved).replace(/\\/g, "/");
+    const removedLines = opts.oldText.split(/\r?\n/).map((l) => `- ${l}`);
+    const addedLines = opts.newText.split(/\r?\n/).map((l) => `+ ${l}`);
+    const diffPreview = [
+      `--- a/${relPath}`,
+      `+++ b/${relPath}`,
+      `@@ ${replacements} replacement(s) @@`,
+      ...removedLines.slice(0, 25),
+      ...addedLines.slice(0, 25),
+    ].join("\n");
+
+    return {
+      path: relPath,
+      replacements,
+      bytesWritten: Buffer.byteLength(updated, "utf8"),
+      diffPreview,
+    };
+  }
+
+  searchText(opts: {
+    query: string;
+    subpath?: string;
+    glob?: string;
+    regex?: boolean;
+    caseSensitive?: boolean;
+    maxMatches?: number;
+  }): {
+    root: string;
+    query: string;
+    engine: "ripgrep" | "node";
+    matches: Array<{ path: string; line: number; text: string }>;
+    truncated: boolean;
+  } {
+    const query = (opts.query ?? "").trim();
+    if (!query) {
+      throw new Error("query must be a non-empty string.");
+    }
+    const startDir = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+      allowSensitiveFiles: true,
+    });
+    if (!fs.existsSync(startDir)) {
+      throw new Error(`Search path does not exist: ${opts.subpath ?? "."}`);
+    }
+    const maxMatches = Math.min(Math.max(1, opts.maxMatches ?? 50), 200);
+    const rootRel = path.relative(this.workspaceRoot, startDir).replace(/\\/g, "/") || ".";
+
+    // Fast path: ripgrep (rg --json) with shell: false
+    const rgArgs = ["--json", "--no-heading", "--max-filesize", "1M"];
+    if (!opts.regex) rgArgs.push("--fixed-strings");
+    if (!opts.caseSensitive) rgArgs.push("--ignore-case");
+    if (opts.glob && opts.glob.trim()) {
+      rgArgs.push("--glob", opts.glob.trim());
+    }
+    for (const d of DEFAULT_IGNORE_DIRS) {
+      rgArgs.push("--glob", `!${d}/**`);
+    }
+    rgArgs.push("--", query, startDir);
+
+    try {
+      const rg = spawnSync("rg", rgArgs, {
+        encoding: "utf8",
+        timeout: 8000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+      });
+      if (rg.error == null && (rg.status === 0 || rg.status === 1)) {
+        const matches: Array<{ path: string; line: number; text: string }> = [];
+        let truncated = false;
+        for (const line of (rg.stdout || "").split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line) as {
+              type?: string;
+              data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } };
+            };
+            if (ev.type !== "match" || !ev.data?.path?.text) continue;
+            const fullPath = path.resolve(ev.data.path.text);
+            if (!this.allowSensitiveFiles && isSensitiveFilename(fullPath)) continue;
+            if (matches.length >= maxMatches) {
+              truncated = true;
+              break;
+            }
+            matches.push({
+              path: path.relative(this.workspaceRoot, fullPath).replace(/\\/g, "/"),
+              line: ev.data.line_number ?? 1,
+              text: (ev.data.lines?.text ?? "").replace(/\r?\n$/, "").slice(0, 300),
+            });
+          } catch {
+            // ignore malformed JSONL line
+          }
+        }
+        return { root: rootRel, query, engine: "ripgrep", matches, truncated };
+      }
+    } catch {
+      // fall through to pure-Node search
+    }
+
+    // Pure-Node fallback
+    const matcher = opts.regex
+      ? new RegExp(query, opts.caseSensitive ? "" : "i")
+      : null;
+    const needleLower = opts.caseSensitive ? query : query.toLowerCase();
+    const globRe = opts.glob?.trim()
+      ? new RegExp(
+          "^" +
+            opts.glob
+              .trim()
+              .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+              .replace(/\*\*/g, ".*")
+              .replace(/\*/g, "[^/]*") +
+            "$",
+          "i"
+        )
+      : null;
+    const isGitIgnored = loadSimpleGitignoreMatcher(this.workspaceRoot);
+    const matches: Array<{ path: string; line: number; text: string }> = [];
+    let truncated = false;
+
+    const scanFile = (full: string) => {
+      if (truncated) return;
+      if (!this.allowSensitiveFiles && isSensitiveFilename(full)) return;
+      const ext = path.extname(full).toLowerCase();
+      if (DEFAULT_IGNORE_EXTS.has(ext)) return;
+      const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+      if (globRe && !globRe.test(path.basename(full)) && !globRe.test(rel)) return;
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(full);
+      } catch {
+        return;
+      }
+      if (!st.isFile() || st.size > 1024 * 1024) return;
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(full);
+      } catch {
+        return;
+      }
+      // Skip binary files containing NUL byte in first 4KB
+      if (buf.subarray(0, 4096).includes(0)) return;
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const lineText = lines[i];
+        const hit = matcher
+          ? matcher.test(lineText)
+          : (opts.caseSensitive ? lineText : lineText.toLowerCase()).includes(needleLower);
+        if (hit) {
+          if (matches.length >= maxMatches) {
+            truncated = true;
+            return;
+          }
+          matches.push({ path: rel, line: i + 1, text: lineText.slice(0, 300) });
+        }
+      }
+    };
+
+    const walk = (dir: string, depth: number) => {
+      if (truncated || depth > 8) return;
+      let items: fs.Dirent[];
+      try {
+        items = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const item of items) {
+        if (truncated) return;
+        const full = path.join(dir, item.name);
+        const rel = path.relative(this.workspaceRoot, full).replace(/\\/g, "/");
+        if (item.isDirectory()) {
+          if (DEFAULT_IGNORE_DIRS.has(item.name) || isGitIgnored(rel, true)) continue;
+          walk(full, depth + 1);
+        } else if (item.isFile()) {
+          if (isGitIgnored(rel, false)) continue;
+          scanFile(full);
+        }
+      }
+    };
+
+    if (fs.statSync(startDir).isFile()) {
+      scanFile(startDir);
+    } else {
+      walk(startDir, 0);
+    }
+
+    return { root: rootRel, query, engine: "node", matches, truncated };
+  }
+
+  gitInspect(opts: {
+    action: "status" | "diff" | "diff_stat" | "log" | "branch";
+    subpath?: string;
+    file?: string;
+    limit?: number;
+  }): {
+    action: string;
+    workdir: string;
+    exitCode: number | null;
+    output: string;
+    truncated: boolean;
+  } {
+    const cwd = resolveConfinedPath(this.workspaceRoot, opts.subpath ?? ".", {
+      allowSensitiveFiles: true,
+    });
+    const limit = Math.min(Math.max(1, opts.limit ?? 15), 50);
+    let args: string[];
+    switch (opts.action) {
+      case "status":
+        args = ["status", "-sb"];
+        break;
+      case "diff_stat":
+        args = ["diff", "--stat"];
+        break;
+      case "diff":
+        args = ["diff"];
+        break;
+      case "log":
+        args = ["log", `-n`, String(limit), "--oneline", "--decorate"];
+        break;
+      case "branch":
+        args = ["branch", "-vv"];
+        break;
+      default:
+        throw new Error(`Unsupported git inspect action: ${String(opts.action)}`);
+    }
+
+    if ((opts.action === "diff" || opts.action === "diff_stat") && opts.file && opts.file.trim()) {
+      const target = resolveConfinedPath(this.workspaceRoot, opts.file.trim(), {
+        allowSensitiveFiles: this.allowSensitiveFiles,
+      });
+      const rel = path.relative(cwd, target).replace(/\\/g, "/");
+      args.push("--", rel);
+    }
+
+    const res = spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      timeout: 8000,
+      maxBuffer: 2 * 1024 * 1024,
+      windowsHide: true,
+      shell: false,
+    });
+
+    const combined = (res.stdout || "") + (res.stderr ? `\n${res.stderr}` : "");
+    const MAX_OUT = 32 * 1024;
+    const truncated = combined.length > MAX_OUT;
+    return {
+      action: opts.action,
+      workdir: path.relative(this.workspaceRoot, cwd).replace(/\\/g, "/") || ".",
+      exitCode: res.status,
+      output: truncated ? combined.slice(0, MAX_OUT) + "\n[...output truncated...]" : combined,
+      truncated,
     };
   }
 
@@ -646,7 +1062,7 @@ export class LocalAgentBridgeManager {
       rec.finishedAtMs = Date.now();
       if (rec.timer) clearTimeout(rec.timer);
       try {
-        rec.child.kill("SIGTERM");
+        killTaskTree(rec.child);
       } catch {
         // ignore
       }
@@ -660,7 +1076,7 @@ export class LocalAgentBridgeManager {
       if (rec.timer) clearTimeout(rec.timer);
       if (rec.child && rec.status === "running") {
         try {
-          rec.child.kill("SIGTERM");
+          killTaskTree(rec.child);
         } catch {
           // ignore
         }
@@ -720,11 +1136,12 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "List Workspace Files",
       description:
-        "List files and directories inside the sandboxed workspace root (zero local LLM cost).",
+        "List files and directories inside the sandboxed workspace root (zero local LLM cost; skips build artifacts, .gitignore matches, and huge QC scratch files by default).",
       inputSchema: {
         subpath: z.string().optional().describe("Relative directory path inside workspace (default: '.')."),
         max_depth: z.number().int().min(1).max(6).optional().describe("Maximum directory depth (default: 3)."),
         max_entries: z.number().int().min(1).max(1000).optional().describe("Maximum entries returned (default: 200)."),
+        include_ignored: z.boolean().optional().describe("Include ignored build/scratch directories and files (default: false)."),
       },
       annotations: READ_ONLY_LOCAL,
     },
@@ -735,6 +1152,73 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
             subpath: args.subpath,
             maxDepth: args.max_depth,
             maxEntries: args.max_entries,
+            includeIgnored: args.include_ignored,
+          })
+        );
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_search_text",
+    {
+      title: "Search Workspace Text",
+      description:
+        "Read-only full-text or regex search inside the sandboxed workspace (uses ripgrep when available, with pure-Node fallback; zero local LLM cost).",
+      inputSchema: {
+        query: z.string().describe("Text or regex pattern to search for."),
+        subpath: z.string().optional().describe("Optional relative subdirectory or file inside workspace."),
+        glob: z.string().optional().describe("Optional filename glob filter (e.g. '*.ts', '*.py')."),
+        regex: z.boolean().optional().describe("Interpret query as regex (default: false, literal substring)."),
+        case_sensitive: z.boolean().optional().describe("Case-sensitive matching (default: false)."),
+        max_matches: z.number().int().min(1).max(200).optional().describe("Max matches to return (default: 50)."),
+      },
+      annotations: READ_ONLY_LOCAL,
+    },
+    async (args) => {
+      try {
+        return okJson(
+          bridge.searchText({
+            query: args.query,
+            subpath: args.subpath,
+            glob: args.glob,
+            regex: args.regex,
+            caseSensitive: args.case_sensitive,
+            maxMatches: args.max_matches,
+          })
+        );
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_git_inspect",
+    {
+      title: "Inspect Git Status / Diff / Log",
+      description:
+        "Read-only Git inspection inside the sandboxed workspace (status, diff, diff_stat, log, branch) without triggering write confirmations.",
+      inputSchema: {
+        action: z
+          .enum(["status", "diff", "diff_stat", "log", "branch"])
+          .describe("Read-only git subcommand to execute."),
+        subpath: z.string().optional().describe("Optional relative subdirectory inside workspace."),
+        file: z.string().optional().describe("Optional relative file path for diff / diff_stat."),
+        limit: z.number().int().min(1).max(50).optional().describe("Commit count for action='log' (default: 15)."),
+      },
+      annotations: READ_ONLY_LOCAL,
+    },
+    async (args) => {
+      try {
+        return okJson(
+          bridge.gitInspect({
+            action: args.action,
+            subpath: args.subpath,
+            file: args.file,
+            limit: args.limit,
           })
         );
       } catch (err) {
@@ -763,6 +1247,36 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
             filePath: args.path,
             offsetLine: args.offset_line,
             limitLines: args.limit_lines,
+          })
+        );
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_edit_file",
+    {
+      title: "Edit Workspace File (Exact Patch)",
+      description:
+        "[Write] Apply a targeted block replacement to an existing UTF-8 text file inside the sandboxed workspace and return a unified diff preview.",
+      inputSchema: {
+        path: z.string().describe("Relative file path inside workspace."),
+        old_text: z.string().describe("Exact existing text block to replace (must match uniquely unless replace_all is true)."),
+        new_text: z.string().describe("Replacement text."),
+        replace_all: z.boolean().optional().describe("Replace all occurrences instead of requiring a unique match (default: false)."),
+      },
+      annotations: WRITE_DESTRUCTIVE_LOCAL,
+    },
+    async (args) => {
+      try {
+        return okJson(
+          bridge.editFile({
+            filePath: args.path,
+            oldText: args.old_text,
+            newText: args.new_text,
+            replaceAll: args.replace_all,
           })
         );
       } catch (err) {
