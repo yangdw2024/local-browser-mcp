@@ -514,6 +514,8 @@ class CdpBrowserConnection {
 
 export class LocalBrowserManager {
   private browserConn: CdpBrowserConnection | null = null;
+  private connectingPromise: Promise<CdpBrowserConnection> | null = null;
+  private connectionEpoch = 0;
   private cachedVersion: CdpVersionInfo | null = null;
   private connectedChannel: BrowserPreferenceChannel = "auto";
   private lastSnapshots = new Map<string, SnapshotResult>();
@@ -558,6 +560,8 @@ export class LocalBrowserManager {
   }
 
   resetConnection(): void {
+    this.connectionEpoch += 1;
+    this.connectingPromise = null;
     if (this.browserConn) {
       this.browserConn.close();
       this.browserConn = null;
@@ -663,27 +667,93 @@ export class LocalBrowserManager {
       this.resetConnection();
     }
 
-    const strictResearchIsolation = this.config.profileMode === "research";
-    const candidates = await resolveBrowserEndpoints(
-      this.cdpBase,
-      desiredChannel,
-      2000,
-      { strictResearchIsolation }
-    );
+    if (this.connectingPromise) {
+      return this.connectingPromise;
+    }
 
-    let lastConnectErr: string | undefined;
-    for (const resolved of candidates) {
-      try {
+    const epoch = this.connectionEpoch;
+    this.connectingPromise = (async () => {
+      const strictResearchIsolation = prefs.profileMode === "research";
+      const candidates = await resolveBrowserEndpoints(
+        this.cdpBase,
+        desiredChannel,
+        2000,
+        { strictResearchIsolation }
+      );
+
+      let lastConnectErr: string | undefined;
+      for (const resolved of candidates) {
+        if (this.connectionEpoch !== epoch) {
+          return this.getBrowserConnection();
+        }
+        try {
+          const conn = await CdpBrowserConnection.connect(
+            resolved.wsUrl,
+            resolved.source,
+            Math.min(this.config.connectTimeoutMs, 5000),
+            () => {
+              if (this.browserConn === conn) {
+                this.browserConn = null;
+                this.cachedVersion = null;
+                this.tabInitialOrigins.clear();
+              }
+            }
+          );
+          if (this.connectionEpoch !== epoch) {
+            conn.close();
+            return this.getBrowserConnection();
+          }
+          conn.onBrowserEvent((method, params) => {
+            if (method === "Target.targetDestroyed") {
+              const targetId = typeof params.targetId === "string" ? params.targetId : "";
+              if (targetId) {
+                conn.detachTarget(targetId);
+                this.lastSnapshots.delete(targetId);
+                this.tabInitialOrigins.delete(targetId);
+                if (this.activeTabId === targetId) this.activeTabId = null;
+              }
+            }
+          });
+          this.browserConn = conn;
+          this.connectedChannel = resolved.channel ?? desiredChannel;
+          return conn;
+        } catch (err) {
+          lastConnectErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      if (prefs.autoLaunch ?? this.config.autoLaunch) {
+        if (this.connectionEpoch !== epoch) {
+          return this.getBrowserConnection();
+        }
+        const portMatch = this.cdpBase.match(/:(\d+)$/);
+        const port = portMatch ? Number(portMatch[1]) : 9222;
+        const launchChannel = desiredChannel !== "auto" ? desiredChannel : this.config.browserChannel;
+        const launched = await launchLocalBrowser({
+          port,
+          channel: launchChannel,
+          browserPath: this.config.browserPath,
+          userDataDir: this.config.userDataDir,
+          profileMode: prefs.profileMode ?? "research",
+          profileDirectory: prefs.preferredProfile ?? this.config.profileDirectory,
+          waitTimeoutMs: this.config.connectTimeoutMs,
+        });
         const conn = await CdpBrowserConnection.connect(
-          resolved.wsUrl,
-          resolved.source,
-          Math.min(this.config.connectTimeoutMs, 5000),
+          launched.version.webSocketDebuggerUrl,
+          "auto-launched",
+          this.config.connectTimeoutMs,
           () => {
-            this.browserConn = null;
-            this.cachedVersion = null;
-            this.tabInitialOrigins.clear();
+            if (this.browserConn === conn) {
+              this.browserConn = null;
+              this.cachedVersion = null;
+              this.tabInitialOrigins.clear();
+            }
           }
         );
+        if (this.connectionEpoch !== epoch) {
+          conn.close();
+          return this.getBrowserConnection();
+        }
         conn.onBrowserEvent((method, params) => {
           if (method === "Target.targetDestroyed") {
             const targetId = typeof params.targetId === "string" ? params.targetId : "";
@@ -696,57 +766,22 @@ export class LocalBrowserManager {
           }
         });
         this.browserConn = conn;
-        this.connectedChannel = resolved.channel ?? desiredChannel;
+        this.connectedChannel = launchChannel ?? "auto";
+        this.cachedVersion = launched.version;
         return conn;
-      } catch (err) {
-        lastConnectErr = err instanceof Error ? err.message : String(err);
       }
-    }
 
-    if (prefs.autoLaunch ?? this.config.autoLaunch) {
-      const portMatch = this.cdpBase.match(/:(\d+)$/);
-      const port = portMatch ? Number(portMatch[1]) : 9222;
-      const launchChannel = desiredChannel !== "auto" ? desiredChannel : this.config.browserChannel;
-      const launched = await launchLocalBrowser({
-        port,
-        channel: launchChannel,
-        browserPath: this.config.browserPath,
-        userDataDir: this.config.userDataDir,
-        profileMode: prefs.profileMode ?? "research",
-        profileDirectory: prefs.preferredProfile ?? this.config.profileDirectory,
-        waitTimeoutMs: this.config.connectTimeoutMs,
-      });
-      const conn = await CdpBrowserConnection.connect(
-        launched.version.webSocketDebuggerUrl,
-        "auto-launched",
-        this.config.connectTimeoutMs,
-        () => {
-          this.browserConn = null;
-          this.cachedVersion = null;
-          this.tabInitialOrigins.clear();
-        }
+      const baseGuidance = buildRecoveryGuidance(this.cdpBase, desiredChannel);
+      throw new Error(
+        lastConnectErr ? `${baseGuidance}\nLast connection error: ${lastConnectErr}` : baseGuidance
       );
-      conn.onBrowserEvent((method, params) => {
-        if (method === "Target.targetDestroyed") {
-          const targetId = typeof params.targetId === "string" ? params.targetId : "";
-          if (targetId) {
-            conn.detachTarget(targetId);
-            this.lastSnapshots.delete(targetId);
-            this.tabInitialOrigins.delete(targetId);
-            if (this.activeTabId === targetId) this.activeTabId = null;
-          }
-        }
-      });
-      this.browserConn = conn;
-      this.connectedChannel = launchChannel ?? "auto";
-      this.cachedVersion = launched.version;
-      return conn;
-    }
+    })().finally(() => {
+      if (this.connectionEpoch === epoch) {
+        this.connectingPromise = null;
+      }
+    });
 
-    const baseGuidance = buildRecoveryGuidance(this.cdpBase, desiredChannel);
-    throw new Error(
-      lastConnectErr ? `${baseGuidance}\nLast connection error: ${lastConnectErr}` : baseGuidance
-    );
+    return this.connectingPromise;
   }
 
   async ensureConnected(): Promise<CdpVersionInfo> {

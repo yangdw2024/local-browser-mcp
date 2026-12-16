@@ -436,14 +436,39 @@ export class HttpAuthController {
     if (this.config.publicUrl) {
       return this.config.publicUrl.replace(/\/+$/, "");
     }
-    const xfProto = typeof req.headers["x-forwarded-proto"] === "string"
-      ? req.headers["x-forwarded-proto"].split(",")[0].trim()
+    const rawHostHeader = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+    const safeHostHeader =
+      rawHostHeader && !/[\s/@\\]/.test(rawHostHeader) ? rawHostHeader : "127.0.0.1:8765";
+
+    const xfProtoRaw = typeof req.headers["x-forwarded-proto"] === "string"
+      ? req.headers["x-forwarded-proto"].split(",")[0].trim().toLowerCase()
       : undefined;
-    const xfHost = typeof req.headers["x-forwarded-host"] === "string"
+    const xfHostRaw = typeof req.headers["x-forwarded-host"] === "string"
       ? req.headers["x-forwarded-host"].split(",")[0].trim()
       : undefined;
-    const proto = xfProto || "http";
-    const host = xfHost || req.headers.host || "127.0.0.1:8765";
+
+    const isTrustedForwardedHost = (candidate: string | undefined): candidate is string => {
+      if (!candidate || /[\s/@\\]/.test(candidate)) return false;
+      const lower = candidate.toLowerCase();
+      if (lower === safeHostHeader.toLowerCase()) return true;
+      const hostOnly = lower.replace(/^(\[[^\]]+\]|[^:]+)(?::\d+)?$/, "$1");
+      return (
+        hostOnly === "127.0.0.1" ||
+        hostOnly === "localhost" ||
+        hostOnly === "[::1]" ||
+        hostOnly.endsWith(".trycloudflare.com") ||
+        hostOnly.endsWith(".ts.net")
+      );
+    };
+
+    const trustedXfHost = isTrustedForwardedHost(xfHostRaw) ? xfHostRaw : undefined;
+    const proto =
+      trustedXfHost && (xfProtoRaw === "http" || xfProtoRaw === "https")
+        ? xfProtoRaw
+        : xfProtoRaw === "https" && (req.headers["cf-visitor"] || req.headers["tailscale-user-login"])
+          ? "https"
+          : "http";
+    const host = trustedXfHost || safeHostHeader;
     return `${proto}://${host}`.replace(/\/+$/, "");
   }
 
@@ -754,16 +779,24 @@ export class HttpAuthController {
       return;
     }
 
-    const lockoutKey = `${pending.clientId}:${req.socket?.remoteAddress ?? "unknown"}`;
+    const remoteIp = req.socket?.remoteAddress ?? "unknown";
+    const lockoutKey = `${pending.clientId}:${remoteIp}`;
+    const ipLockoutKey = `ip:${remoteIp}`;
     const failureRec = this.consentFailures.get(lockoutKey);
+    const ipFailureRec = this.consentFailures.get(ipLockoutKey);
     const now = Date.now();
     const wantsHtml =
       typeof req.headers.accept === "string" &&
       req.headers.accept.includes("text/html") &&
       !req.headers.accept.includes("application/json");
 
-    if (failureRec && failureRec.lockedUntil > now) {
-      const retryAfterSec = Math.max(1, Math.ceil((failureRec.lockedUntil - now) / 1000));
+    const activeLockUntil = Math.max(
+      failureRec && failureRec.lockedUntil > now ? failureRec.lockedUntil : 0,
+      ipFailureRec && ipFailureRec.lockedUntil > now ? ipFailureRec.lockedUntil : 0
+    );
+
+    if (activeLockUntil > now) {
+      const retryAfterSec = Math.max(1, Math.ceil((activeLockUntil - now) / 1000));
       if (wantsHtml) {
         const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Locked</title><style>body{margin:0;font-family:sans-serif;background:#0f172a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}.card{max-width:420px;background:#1e293b;border:1px solid #f87171;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:18px;color:#f87171}p{color:#cbd5e1;font-size:13.5px;line-height:1.5}</style></head><body><div class="card"><h1>Too Many Invalid Attempts</h1><p>Authorization is temporarily locked for ${retryAfterSec}s due to repeated invalid passcodes. Check the current passcode in your local Sidecar panel and try again later.</p></div></body></html>`;
         res.writeHead(429, {
@@ -790,25 +823,40 @@ export class HttpAuthController {
     const supplied = body.passcode ?? "";
     if (!timingSafeStringEqual(supplied, this._oauthPasscode)) {
       const nextCount = (failureRec && failureRec.lockedUntil <= now ? failureRec.count : 0) + 1;
-      const locked = nextCount >= this.maxConsentFailures;
+      const nextIpCount = (ipFailureRec && ipFailureRec.lockedUntil <= now ? ipFailureRec.count : 0) + 1;
+      const locked = nextCount >= this.maxConsentFailures || nextIpCount >= this.maxConsentFailures;
       this.consentFailures.set(lockoutKey, {
-        count: locked ? 0 : nextCount,
-        lockedUntil: locked ? now + this.lockoutWindowSec * 1000 : 0,
+        count: nextCount >= this.maxConsentFailures ? 0 : nextCount,
+        lockedUntil: nextCount >= this.maxConsentFailures ? now + this.lockoutWindowSec * 1000 : 0,
+      });
+      this.consentFailures.set(ipLockoutKey, {
+        count: nextIpCount >= this.maxConsentFailures ? 0 : nextIpCount,
+        lockedUntil: nextIpCount >= this.maxConsentFailures ? now + this.lockoutWindowSec * 1000 : 0,
       });
       if (locked) {
-        sendJson(
-          res,
-          429,
-          {
-            error: "temporarily_locked",
-            error_description: `Too many invalid passcode attempts. Locked for ${this.lockoutWindowSec}s.`,
-            retry_after: this.lockoutWindowSec,
-          },
-          { "Retry-After": String(this.lockoutWindowSec) }
-        );
+        if (wantsHtml) {
+          const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Locked</title><style>body{margin:0;font-family:sans-serif;background:#0f172a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}.card{max-width:420px;background:#1e293b;border:1px solid #f87171;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:18px;color:#f87171}p{color:#cbd5e1;font-size:13.5px;line-height:1.5}</style></head><body><div class="card"><h1>Too Many Invalid Attempts</h1><p>Authorization is temporarily locked for ${this.lockoutWindowSec}s due to repeated invalid passcodes. Check the current passcode in your local Sidecar panel and try again later.</p></div></body></html>`;
+          res.writeHead(429, {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "retry-after": String(this.lockoutWindowSec),
+          });
+          res.end(html);
+        } else {
+          sendJson(
+            res,
+            429,
+            {
+              error: "temporarily_locked",
+              error_description: `Too many invalid passcode attempts. Locked for ${this.lockoutWindowSec}s.`,
+              retry_after: this.lockoutWindowSec,
+            },
+            { "Retry-After": String(this.lockoutWindowSec) }
+          );
+        }
         return;
       }
-      const remaining = this.maxConsentFailures - nextCount;
+      const remaining = Math.min(this.maxConsentFailures - nextCount, this.maxConsentFailures - nextIpCount);
       if (wantsHtml) {
         const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Invalid Passcode</title><style>body{margin:0;font-family:sans-serif;background:#0f172a;color:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}.card{max-width:420px;background:#1e293b;border:1px solid #fbbf24;border-radius:14px;padding:22px}h1{margin:0 0 8px;font-size:18px;color:#fbbf24}p{color:#cbd5e1;font-size:13.5px;line-height:1.5}a{color:#38bdf8}</style></head><body><div class="card"><h1>Invalid Local Passcode</h1><p>The passcode did not match (${remaining} attempt(s) remaining before temporary lockout). Please go back and paste the exact passcode from your local Sidecar panel.</p></div></body></html>`;
         res.writeHead(403, {
@@ -826,6 +874,7 @@ export class HttpAuthController {
     }
 
     this.consentFailures.delete(lockoutKey);
+    this.consentFailures.delete(ipLockoutKey);
 
     this.pendingForms.delete(formToken);
     const code = crypto.randomBytes(24).toString("base64url");

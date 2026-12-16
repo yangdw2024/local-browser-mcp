@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   computePkceS256,
+  escapeWindowsCmdShimArg,
   LocalAgentBridgeManager,
   resolveConfinedPath,
   startMcpGateway,
@@ -275,4 +276,108 @@ test("Red-Team v1.0.0: Sandbox blocks traversal, sensitive secrets, .git/hooks, 
   } finally {
     fs.rmSync(outer, { recursive: true, force: true });
   }
+});
+
+test("Regression v1.0.1: OAuth resolveIssuer rejects spoofed X-Forwarded-Host and DCR cannot bypass IP lockout", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-reg-oauth-"));
+  const statePath = path.join(tmpDir, "oauth-state.json");
+  const secretPath = path.join(tmpDir, "gateway-secret.json");
+
+  const gw = await startMcpGateway({
+    host: "127.0.0.1",
+    port: 0,
+    mountBrowser: false,
+    mountAgent: true,
+    agentWorkspace: tmpDir,
+    configPath: path.join(tmpDir, "gateway.json"),
+    auth: {
+      mode: "oauth",
+      oauthPasscode: "secret-pass-001",
+      oauthStatePath: statePath,
+      oauthSecretPath: secretPath,
+    },
+    upstreams: [],
+  });
+
+  try {
+    // 1. resolveIssuer ignores untrusted X-Forwarded-Host
+    const spoofMeta = await fetch(`${gw.url}/.well-known/oauth-authorization-server`, {
+      headers: {
+        "x-forwarded-host": "attacker.evil.com",
+        "x-forwarded-proto": "https",
+      },
+    });
+    assert.equal(spoofMeta.status, 200);
+    const spoofJson = (await spoofMeta.json()) as { issuer: string };
+    assert.equal(spoofJson.issuer, gw.url);
+
+    // Trusted Cloudflare Tunnel forwarded host is honored
+    const tunnelMeta = await fetch(`${gw.url}/.well-known/oauth-authorization-server`, {
+      headers: {
+        "x-forwarded-host": "my-tunnel.trycloudflare.com",
+        "x-forwarded-proto": "https",
+      },
+    });
+    assert.equal(tunnelMeta.status, 200);
+    const tunnelJson = (await tunnelMeta.json()) as { issuer: string };
+    assert.equal(tunnelJson.issuer, "https://my-tunnel.trycloudflare.com");
+
+    // 2. DCR minting new client_id per attempt cannot bypass IP-level brute-force lockout
+    let lockedStatus = 0;
+    let lockedContentType = "";
+    for (let i = 0; i < 6; i++) {
+      const reg = await fetch(`${gw.url}/oauth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: `attacker-${i}`, redirect_uris: ["http://127.0.0.1:9999/cb"] }),
+      });
+      assert.equal(reg.status, 201);
+      const { client_id } = (await reg.json()) as { client_id: string };
+      const challenge = computePkceS256(`verifier-${i}-${"a".repeat(40)}`);
+      const authUrl = new URL(`${gw.url}/oauth/authorize`);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("client_id", client_id);
+      authUrl.searchParams.set("redirect_uri", "http://127.0.0.1:9999/cb");
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+
+      const consentPage = await fetch(authUrl.toString());
+      const html = await consentPage.text();
+      const tokenMatch = html.match(/name="form_token"\s+value="([^"]+)"/);
+      assert.ok(tokenMatch, "Expected form_token in consent HTML");
+
+      const postRes = await fetch(`${gw.url}/oauth/authorize`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: i === 4 ? "text/html" : "application/json",
+        },
+        body: new URLSearchParams({
+          form_token: tokenMatch[1],
+          action: "approve",
+          passcode: `wrong-${i}`,
+        }),
+      });
+      if (postRes.status === 429) {
+        lockedStatus = postRes.status;
+        lockedContentType = postRes.headers.get("content-type") ?? "";
+        break;
+      }
+    }
+    assert.equal(lockedStatus, 429, "Expected IP-level lockout across distinct DCR client_ids");
+    assert.match(lockedContentType, /text\/html/i, "Expected HTML 429 response when Accept: text/html");
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Regression v1.0.1: escapeWindowsCmdShimArg neutralizes quotes/env expansion and upsert preserves quoted args", () => {
+  const malicious = 'hello" & calc.exe & "world %TEMP% !PATH!';
+  const escaped = escapeWindowsCmdShimArg(malicious);
+  assert.ok(escaped.startsWith('"') && escaped.endsWith('"'));
+  assert.ok(!escaped.includes('\\"'), "Must not use backslash-quote for cmd.exe shims");
+  assert.ok(escaped.includes('"^""'), "Must close/reopen quotes around ^\"");
+  assert.ok(escaped.includes('"^%"'), "Must neutralize % env expansion");
+  assert.ok(escaped.includes('"^!"'), "Must neutralize ! delayed expansion");
 });

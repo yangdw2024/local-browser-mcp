@@ -37,8 +37,41 @@ const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-proto",
   "forwarded",
   "cf-connecting-ip",
+  "cf-ray",
+  "cf-visitor",
+  "x-real-ip",
+  "via",
   "tailscale-user-login",
 ] as const;
+
+function splitCommandArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (ch === "\\" && quote === '"' && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\")) {
+        cur += raw[++i];
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
 
 export interface GatewayPidRecord {
   pid: number;
@@ -193,7 +226,9 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 class StdioUpstreamProxy {
   private client: Client | null = null;
   private transport: StdioClientTransport | null = null;
+  private activeConnectTransport: StdioClientTransport | null = null;
   private connecting: Promise<Client> | null = null;
+  private inFlight = 0;
   private disposed = false;
   private restartTimer: NodeJS.Timeout | null = null;
   public status: "idle" | "connected" | "restarting" | "degraded" = "idle";
@@ -227,6 +262,7 @@ class StdioUpstreamProxy {
         env: mergedEnv,
         stderr: "pipe",
       });
+      this.activeConnectTransport = transport;
 
       const client = new Client(
         { name: `local-browser-gateway-${this.config.route}`, version: PACKAGE_VERSION },
@@ -245,6 +281,18 @@ class StdioUpstreamProxy {
 
       try {
         await withTimeout(client.connect(transport), Math.min(this.requestTimeoutMs, 30000), `Upstream /${this.config.route}/mcp connect`);
+        if (this.disposed) {
+          const pid = transport.pid ?? null;
+          try {
+            await transport.close();
+          } catch {
+            // ignore
+          }
+          if (pid && process.platform === "win32") {
+            killWindowsProcessTree(pid);
+          }
+          throw new Error(`Upstream /${this.config.route}/mcp was disposed during connect`);
+        }
         this.transport = transport;
         this.client = client;
         this.status = "connected";
@@ -261,6 +309,10 @@ class StdioUpstreamProxy {
           // ignore
         }
         throw err;
+      } finally {
+        if (this.activeConnectTransport === transport) {
+          this.activeConnectTransport = null;
+        }
       }
     })();
 
@@ -294,15 +346,18 @@ class StdioUpstreamProxy {
 
   private async runGuarded<T>(label: string, fn: (client: Client) => Promise<T>): Promise<T> {
     const client = await this.ensureConnected();
+    this.inFlight += 1;
     try {
       return await withTimeout(fn(client), this.requestTimeoutMs, `Upstream /${this.config.route}/mcp ${label}`);
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
-      if (this.lastError.includes("timed out")) {
-        // Tear down stuck stdio pipe so subsequent calls reconnect cleanly
+      if (this.lastError.includes("timed out") && this.inFlight <= 1) {
+        // Tear down stuck stdio pipe only when no other concurrent calls are sharing it
         await this.dispose(false);
       }
       throw err;
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
     }
   }
 
@@ -365,9 +420,15 @@ class StdioUpstreamProxy {
       this.restartTimer = null;
     }
     const transport = this.transport;
+    const pendingTransport =
+      this.activeConnectTransport && this.activeConnectTransport !== transport
+        ? this.activeConnectTransport
+        : null;
     const pid = transport?.pid ?? null;
+    const pendingPid = pendingTransport?.pid ?? null;
     this.client = null;
     this.transport = null;
+    this.activeConnectTransport = null;
     this.status = "idle";
     if (transport) {
       try {
@@ -376,8 +437,18 @@ class StdioUpstreamProxy {
         // ignore close errors
       }
     }
+    if (pendingTransport) {
+      try {
+        await pendingTransport.close();
+      } catch {
+        // ignore close errors
+      }
+    }
     if (pid && process.platform === "win32") {
       killWindowsProcessTree(pid);
+    }
+    if (pendingPid && process.platform === "win32") {
+      killWindowsProcessTree(pendingPid);
     }
   }
 }
@@ -901,7 +972,7 @@ export async function startMcpGateway(
       const args = Array.isArray(body.args)
         ? body.args.map((a) => String(a))
         : typeof body.args === "string" && body.args.trim()
-          ? body.args.trim().split(/\s+/)
+          ? splitCommandArgs(body.args.trim())
           : [];
       const envObj: Record<string, string> = {};
       if (body.env && typeof body.env === "object" && !Array.isArray(body.env)) {

@@ -118,6 +118,7 @@ export {
   isSensitiveFilename,
   buildAgentCommandSpec,
   escapeWindowsCmdArg,
+  escapeWindowsCmdShimArg,
 } from "./agent-bridge.js";
 export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
 export { connectGeminiDevMode, resolveChromeDevToolsWsUrl } from "./recipes/gemini-devmode.js";

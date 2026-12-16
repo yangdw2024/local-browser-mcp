@@ -77,6 +77,7 @@ interface InternalTaskRecord {
   finishedAtMs?: number;
   exitCode: number | null;
   logs: string;
+  droppedChars?: number;
   gitDiffStat?: string | null;
   child?: ChildProcess;
   timer?: NodeJS.Timeout;
@@ -364,6 +365,46 @@ export function escapeWindowsCmdArg(arg: string): string {
   return `"${escaped}"`;
 }
 
+/**
+ * Safely escapes an argument for Windows cmd.exe (.cmd/.bat shims) when shell: true is required.
+ * Closes quotes around ^", ^%, and ^! so cmd.exe never exits quote mode on attacker-supplied quotes.
+ */
+export function escapeWindowsCmdShimArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
+  const sanitized = arg.replace(/\r?\n/g, " ");
+  const escaped = sanitized
+    .replace(/(\\*)"/g, '$1$1"^""')
+    .replace(/(\\*)$/, "$1$1")
+    .replace(/%/g, '"^%"')
+    .replace(/!/g, '"^!"');
+  return `"${escaped}"`;
+}
+
+function resolveWindowsBinary(bin: string): { path: string; isCmdShim: boolean } | null {
+  try {
+    const res = spawnSync("where", [bin], {
+      encoding: "utf8",
+      timeout: 2000,
+      windowsHide: true,
+    });
+    if (res.status !== 0 || !res.stdout.trim()) return null;
+    const lines = res.stdout
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const realPath = lines.find((l) => !isWindowsAppStub(l));
+    if (!realPath) return null;
+    return {
+      path: realPath,
+      isCmdShim: /\.(cmd|bat)$/i.test(realPath),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function buildAgentCommandSpec(agent: LocalAgentKind, prompt: string): AgentCommandSpec {
   if (agent === "codex") {
     return {
@@ -409,6 +450,17 @@ function appendBoundedLog(current: string, chunk: string): string {
   const combined = current + chunk;
   if (combined.length <= MAX_LOG_CHARS) return combined;
   return "[...older output truncated...]\n" + combined.slice(combined.length - MAX_LOG_CHARS);
+}
+
+function appendTaskLog(record: InternalTaskRecord, chunk: string): void {
+  const combined = record.logs + chunk;
+  if (combined.length <= MAX_LOG_CHARS) {
+    record.logs = combined;
+    return;
+  }
+  const dropped = combined.length - MAX_LOG_CHARS;
+  record.droppedChars = (record.droppedChars ?? 0) + dropped;
+  record.logs = "[...older output truncated...]\n" + combined.slice(dropped);
 }
 
 export class LocalAgentBridgeManager {
@@ -1209,10 +1261,20 @@ export class LocalAgentBridgeManager {
       });
     } else {
       const isWin = process.platform === "win32";
-      const spawnArgs = isWin ? spec.args.map(escapeWindowsCmdArg) : spec.args;
-      child = spawn(spec.bin, spawnArgs, {
+      let spawnBin = spec.bin;
+      let useWinShell = isWin;
+      let spawnArgs = spec.args;
+      if (isWin) {
+        const resolved = resolveWindowsBinary(spec.bin);
+        if (resolved) {
+          spawnBin = resolved.path;
+          useWinShell = resolved.isCmdShim;
+        }
+        spawnArgs = useWinShell ? spec.args.map(escapeWindowsCmdShimArg) : spec.args;
+      }
+      child = spawn(spawnBin, spawnArgs, {
         cwd: record.cwdAbs,
-        shell: isWin,
+        shell: useWinShell,
         windowsHide: true,
         stdio: [spec.stdinPrompt !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
       });
@@ -1229,7 +1291,7 @@ export class LocalAgentBridgeManager {
       if (record.status === "running") {
         record.status = "timed_out";
         record.finishedAtMs = Date.now();
-        record.logs = appendBoundedLog(record.logs, `\n[agent-bridge] Task timed out after ${record.timeoutMs}ms\n`);
+        appendTaskLog(record, `\n[agent-bridge] Task timed out after ${record.timeoutMs}ms\n`);
         try {
           killTaskTree(child);
         } catch {
@@ -1241,16 +1303,16 @@ export class LocalAgentBridgeManager {
     }, record.timeoutMs);
 
     child.stdout?.on("data", (d: Buffer) => {
-      record.logs = appendBoundedLog(record.logs, d.toString("utf8"));
+      appendTaskLog(record, d.toString("utf8"));
     });
     child.stderr?.on("data", (d: Buffer) => {
-      record.logs = appendBoundedLog(record.logs, d.toString("utf8"));
+      appendTaskLog(record, d.toString("utf8"));
     });
     child.once("error", (err) => {
       if (record.timer) clearTimeout(record.timer);
       record.status = "failed";
       record.finishedAtMs = Date.now();
-      record.logs = appendBoundedLog(record.logs, `\n[agent-bridge] Spawn error: ${err.message}\n`);
+      appendTaskLog(record, `\n[agent-bridge] Spawn error: ${err.message}\n`);
       record.child = undefined;
       this.persistTasks();
       this.drainQueue();
@@ -1361,16 +1423,20 @@ export class LocalAgentBridgeManager {
     if (!rec) {
       throw new Error(`Unknown task_id "${opts.taskId}".`);
     }
-    const offset = Math.max(0, opts.offset ?? 0);
+    const droppedChars = rec.droppedChars ?? 0;
+    const totalChars = droppedChars + rec.logs.length;
+    const requestedOffset = Math.max(0, opts.offset ?? 0);
+    const effectiveOffset = Math.max(requestedOffset, droppedChars);
+    const localOffset = effectiveOffset - droppedChars;
     const limit = Math.min(Math.max(100, opts.limit ?? 8000), 32000);
-    const chunk = rec.logs.slice(offset, offset + limit);
+    const chunk = rec.logs.slice(localOffset, localOffset + limit);
     return {
       taskId: rec.taskId,
       status: rec.status,
-      totalChars: rec.logs.length,
-      offset,
+      totalChars,
+      offset: effectiveOffset,
       chunk,
-      hasMore: offset + limit < rec.logs.length,
+      hasMore: localOffset + chunk.length < rec.logs.length,
     };
   }
 
