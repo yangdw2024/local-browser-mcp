@@ -523,8 +523,14 @@ export function createHubService({
         },
         body: JSON.stringify(payload || {}),
       }, timeoutMs);
-      if (!resp.ok) return null;
-      return await resp.json();
+      const parsed = await resp.json().catch(() => null);
+      if (!resp.ok) {
+        if (parsed && typeof parsed === 'object') {
+          return { ok: false, status: resp.status, ...parsed };
+        }
+        return { ok: false, status: resp.status, error: `Gateway admin HTTP ${resp.status}` };
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -1142,8 +1148,12 @@ export function createHubService({
 
     async upsertWorkspace(data = {}) {
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
-      const id = String(data.id || '').trim();
       const wsPath = validateWorkspaceDir(data.path);
+      let id = String(data.id || '').trim().toLowerCase();
+      if (!id) {
+        const base = basename(wsPath).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+        id = (base || 'workspace').slice(0, 40);
+      }
       const policy = ['read-only', 'code-edit', 'full-cli'].includes(data.policy) ? data.policy : 'full-cli';
       const res = await callGatewayAdmin(port, '/_admin/workspaces/upsert', {
         id,
@@ -1154,6 +1164,9 @@ export function createHubService({
       });
       if (!res || res.ok === false) {
         throw new Error(res?.error || 'Failed to save workspace');
+      }
+      if (res.workspace?.path && data.activate !== false) {
+        gwMeta.workspace = res.workspace.path;
       }
       return res;
     },
@@ -1218,10 +1231,53 @@ export function createHubService({
     async testNotifier(data = {}) {
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
       const res = await callGatewayAdmin(port, '/_admin/notifier/test', {}, 10000);
-      if (!res) {
-        throw new Error('Gateway admin control unavailable');
+      if (!res || res.ok === false) {
+        throw new Error(res?.error || 'Gateway admin control unavailable');
       }
       return res;
+    },
+
+    async pickFolder(data = {}) {
+      const initial = typeof data.initialPath === 'string' && existsSync(data.initialPath.trim())
+        ? data.initialPath.trim()
+        : '';
+      const runPicker = (cmd, args) => new Promise((resolvePromise) => {
+        const child = spawnImpl(cmd, args, { windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        child.stdout?.on('data', (d) => { out += d.toString('utf8'); });
+        child.on('error', () => resolvePromise({ ok: false, cancelled: true, path: '' }));
+        child.on('close', (code) => {
+          const picked = out.trim();
+          if (code === 0 && picked) {
+            resolvePromise({ ok: true, cancelled: false, path: picked });
+          } else {
+            resolvePromise({ ok: true, cancelled: true, path: '' });
+          }
+        });
+      });
+
+      if (platform === 'win32') {
+        const psScript = [
+          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+          'Add-Type -AssemblyName System.Windows.Forms | Out-Null',
+          '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+          '$dlg.Description = "Select Workspace Directory"',
+          '$dlg.UseDescriptionForTitle = $true',
+          '$dlg.ShowNewFolderButton = $true',
+          ...(initial ? [`$dlg.SelectedPath = '${initial.replace(/'/g, "''")}'`] : []),
+          '$top = New-Object System.Windows.Forms.Form',
+          '$top.TopMost = $true',
+          'if ($dlg.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+          '$top.Dispose()',
+        ].join('; ');
+        return runPicker('powershell', ['-NoProfile', '-STA', '-Command', psScript]);
+      }
+      if (platform === 'darwin') {
+        return runPicker('osascript', ['-e', 'POSIX path of (choose folder with prompt "Select Workspace Directory")']);
+      }
+      const zRes = await runPicker('zenity', ['--file-selection', '--directory', '--title=Select Workspace Directory']);
+      if (zRes.ok) return zRes;
+      return runPicker('kdialog', ['--getexistingdirectory', initial || homedir()]);
     },
 
     async listAdapters() {

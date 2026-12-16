@@ -420,7 +420,10 @@ export function createSidecarHtml() {
       <div class="grid">
         <div class="field full">
           <label data-i18n="workspaceLabel">沙盒锁定工作区目录 (--workspace)</label>
-          <input id="gwWorkspace" placeholder="Enter local workspace directory">
+          <div class="input-row">
+            <input id="gwWorkspace" placeholder="Enter local workspace directory">
+            <button id="wsBrowseTopBtn" class="sm" type="button">浏览...</button>
+          </div>
         </div>
         <div class="field">
           <label data-i18n="gwPort">本地回环端口 (127.0.0.1)</label>
@@ -471,6 +474,7 @@ export function createSidecarHtml() {
             <label>本地目录路径</label>
             <div class="input-row">
               <input id="wsAddPath" placeholder="E:\\YDW\\Trae_Gaussian">
+              <button id="wsBrowseAddBtn" class="sm" type="button">浏览...</button>
               <button id="wsSaveBtn" class="primary sm" type="button">保存并切换</button>
             </div>
           </div>
@@ -2040,18 +2044,68 @@ export function createSidecarHtml() {
     f.style.display = f.style.display === 'none' ? 'grid' : 'none';
   });
 
+  function deriveWorkspaceSlug(dirPath) {
+    const parts = String(dirPath || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/);
+    const tail = (parts[parts.length - 1] || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    return (tail || 'workspace').slice(0, 40);
+  }
+
+  $('wsBrowseTopBtn').addEventListener('click', async () => {
+    const btn = $('wsBrowseTopBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/fs/pick-folder', { initialPath: $('gwWorkspace').value.trim() });
+      if (res && res.path) {
+        $('gwWorkspace').value = res.path;
+      }
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('wsBrowseAddBtn').addEventListener('click', async () => {
+    const btn = $('wsBrowseAddBtn');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/fs/pick-folder', { initialPath: $('wsAddPath').value.trim() || $('gwWorkspace').value.trim() });
+      if (res && res.path) {
+        $('wsAddPath').value = res.path;
+        if (!$('wsAddId').value.trim()) {
+          $('wsAddId').value = deriveWorkspaceSlug(res.path);
+        }
+      }
+    } catch (err) {
+      showToast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   $('wsSaveBtn').addEventListener('click', async () => {
     const btn = $('wsSaveBtn');
+    const wsPath = $('wsAddPath').value.trim();
+    if (!wsPath) {
+      showToast(lang === 'zh' ? '请先选择或输入本地目录路径' : 'Please select or enter a local directory path', 'err');
+      return;
+    }
+    if (!$('wsAddId').value.trim()) {
+      $('wsAddId').value = deriveWorkspaceSlug(wsPath);
+    }
     btn.disabled = true;
     try {
       const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
-      await api('/api/gateway/workspace/upsert', {
+      const res = await api('/api/gateway/workspace/upsert', {
         port,
         id: $('wsAddId').value.trim(),
-        path: $('wsAddPath').value.trim(),
+        path: wsPath,
         policy: $('wsAddPolicy').value,
         activate: true,
       });
+      if (res && res.workspace && res.workspace.path) {
+        $('gwWorkspace').value = res.workspace.path;
+      }
       $('wsAddForm').style.display = 'none';
       $('wsAddId').value = '';
       $('wsAddPath').value = '';

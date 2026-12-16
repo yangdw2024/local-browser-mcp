@@ -113,6 +113,7 @@ export async function startServer({
   registerPostOnly('/api/gateway/agent-settings', data => activeService.updateAgentSettings(data));
   registerPostOnly('/api/gateway/notifier/update', data => activeService.updateNotifier(data));
   registerPostOnly('/api/gateway/notifier/test', data => activeService.testNotifier(data));
+  registerPostOnly('/api/fs/pick-folder', data => activeService.pickFolder(data));
   registerPostOnly('/api/adapters/list', () => activeService.listAdapters());
   registerPostOnly('/api/tunnel/start', data => activeService.startTunnel(data));
   registerPostOnly('/api/tunnel/stop', data => activeService.stopTunnel(data));
