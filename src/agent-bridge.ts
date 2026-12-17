@@ -1,9 +1,10 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import type { LocalBrowserManager } from "./cdp-client.js";
 import { PACKAGE_VERSION } from "./mcp-server.js";
 import { TaskNotifier } from "./notifier.js";
 import { TaskStore, type PersistedTaskRecord, type TaskStatus } from "./task-governor.js";
@@ -45,6 +46,10 @@ export interface AgentBridgeConfig {
   maxTaskRuntimeMs?: number;
   /** Allow reading/writing sensitive files like .env / *.key (default: false) */
   allowSensitiveFiles?: boolean;
+  /** Optional shared LocalBrowserManager so /agent/mcp can expose unified local_browser_action */
+  browserManager?: LocalBrowserManager | null;
+  /** Optional override for omni-desktop CLI executable */
+  omniDesktopBin?: string;
 }
 
 export interface AgentTaskSummary {
@@ -141,7 +146,8 @@ const AGENT_BRIDGE_INSTRUCTIONS = [
   "2. Prefer local_batch_exec to group multiple read/edit/command steps into ONE MCP call instead of triggering repetitive per-command confirmation dialogs.",
   "3. Prefer local_edit_file over local_write_file for targeted patches to existing files.",
   "4. Use agent_dispatch_task for heavy multi-step coding/refactoring jobs where delegating to a local CLI agent adds real value. It returns immediately with task_id and auto-queues if concurrency slots are full.",
-  "5. All file and command paths are strictly confined to the registered workspaces and their read-only / code-edit / full-cli policies.",
+  "5. Use local_browser_action to inspect/navigate/interact with the user's local Chrome/Edge/Brave (CDP), and local_desktop_action to observe/act on native Windows apps via omni-desktop without needing extra MCP app connections.",
+  "6. All file and command paths are strictly confined to the registered workspaces and their read-only / code-edit / full-cli policies.",
 ].join("\n");
 
 const WRITE_TRUSTED_LOCAL = {
@@ -475,6 +481,8 @@ export class LocalAgentBridgeManager {
   private readonly taskStore: TaskStore;
   private readonly tasks = new Map<string, InternalTaskRecord>();
   private readonly taskQueue: string[] = [];
+  public readonly browserManager: LocalBrowserManager | null;
+  private readonly omniDesktopBin: string;
 
   get workspaceRoot(): string {
     return this.getActiveWorkspace().path;
@@ -501,6 +509,8 @@ export class LocalAgentBridgeManager {
     this._toolAnnotationMode = config.toolAnnotationMode === "trusted" ? "trusted" : "strict";
     this.notifier = config.notifier ?? null;
     this.taskStore = new TaskStore(config.tasksStorePath === undefined ? null : config.tasksStorePath);
+    this.browserManager = config.browserManager ?? null;
+    this.omniDesktopBin = config.omniDesktopBin?.trim() || process.env.OMNI_DESKTOP_BIN?.trim() || "omni-desktop";
 
     const normalizedList: WorkspaceEntry[] = [];
     if (Array.isArray(config.workspaces) && config.workspaces.length > 0) {
@@ -1628,6 +1638,72 @@ export class LocalAgentBridgeManager {
     };
   }
 
+  async runOmniDesktopCli(cliArgs: string[], timeoutMs: number = 25_000): Promise<unknown> {
+    const execCandidate = (cmd: string, args: string[]) =>
+      new Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null; notFound?: boolean }>((resolve) => {
+        execFile(
+          cmd,
+          args,
+          {
+            windowsHide: true,
+            timeout: timeoutMs,
+            maxBuffer: 8 * 1024 * 1024,
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              PYTHONIOENCODING: "utf-8",
+              PYTHONUTF8: "1",
+            },
+          },
+          (err, stdout, stderr) => {
+            const errCode = (err as NodeJS.ErrnoException | null)?.code;
+            if (errCode === "ENOENT") {
+              resolve({ ok: false, stdout: "", stderr: "ENOENT", code: null, notFound: true });
+              return;
+            }
+            const exitCode = typeof (err as { code?: unknown } | null)?.code === "number"
+              ? ((err as { code: number }).code)
+              : err
+                ? 1
+                : 0;
+            resolve({
+              ok: !err,
+              stdout: String(stdout ?? ""),
+              stderr: String(stderr ?? ""),
+              code: exitCode,
+            });
+          }
+        );
+      });
+
+    let res = await execCandidate(this.omniDesktopBin, cliArgs);
+    if (res.notFound) {
+      const pyCandidates = process.platform === "win32" ? ["python", "py"] : ["python3", "python"];
+      for (const py of pyCandidates) {
+        res = await execCandidate(py, ["-m", "omni_desktop_mcp.cli", ...cliArgs]);
+        if (!res.notFound) break;
+      }
+    }
+    if (res.notFound) {
+      throw new Error(
+        "omni-desktop CLI not found on PATH. Install with `pip install omni-desktop-mcp` or set OMNI_DESKTOP_BIN."
+      );
+    }
+
+    const lines = res.stdout.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(lines[i]);
+      } catch {
+        // continue scanning from end
+      }
+    }
+    if (!res.ok) {
+      throw new Error(res.stderr.trim() || res.stdout.trim() || `omni-desktop exited with code ${res.code ?? 1}`);
+    }
+    return { ok: true, output: res.stdout.trim() };
+  }
+
   private toSummary(rec: InternalTaskRecord): AgentTaskSummary {
     const endMs = rec.finishedAtMs ?? Date.now();
     const qIdx = rec.status === "queued" ? this.taskQueue.indexOf(rec.taskId) : -1;
@@ -2076,6 +2152,230 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     async () => {
       try {
         return okJson({ tasks: bridge.listTasks() });
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_browser_action",
+    {
+      title: "Unified Local Browser (CDP)",
+      description:
+        "Control the user's local Chrome/Edge/Brave browser via CDP directly from /agent/mcp (status, tabs, navigate, snapshot, extract_text, click, type, press, scroll, screenshot, evaluate, close_tab).",
+      inputSchema: {
+        action: z
+          .enum([
+            "status",
+            "tabs",
+            "navigate",
+            "snapshot",
+            "extract_text",
+            "click",
+            "type",
+            "press",
+            "scroll",
+            "screenshot",
+            "evaluate",
+            "close_tab",
+          ])
+          .describe("Browser action to run."),
+        url: z.string().optional().describe("URL for action='navigate'."),
+        tab_id: z.string().optional().describe("Target tab ID (optional, defaults to active tab)."),
+        selector: z.string().optional().describe("CSS selector for click/type/extract_text/snapshot."),
+        ref: z.string().optional().describe("Snapshot ref (e.g. e1) for click/type."),
+        text: z.string().optional().describe("Text to type for action='type'."),
+        key: z.string().optional().describe("Key name for action='press' (e.g. Enter, Tab)."),
+        delta_y: z.number().optional().describe("Scroll deltaY in pixels for action='scroll' (default: 500)."),
+        expression: z.string().optional().describe("JS expression for action='evaluate'."),
+        full_page: z.boolean().optional().describe("Capture full page for action='screenshot'."),
+        max_chars: z.number().int().min(200).max(50000).optional().describe("Max chars for extract_text."),
+        confirm_write: z.boolean().optional().describe("Explicit confirmation for cross-origin browser writes."),
+      },
+      annotations: writeAnnotations,
+    },
+    async (args) => {
+      try {
+        const bm = bridge.browserManager;
+        if (!bm) {
+          throw new Error(
+            "LocalBrowserManager is not mounted on this gateway instance. Start gateway with mountBrowser=true (default)."
+          );
+        }
+        switch (args.action) {
+          case "status": {
+            const info = await bm.ensureConnected();
+            return okJson({ connected: true, browser: info.Browser, cdpUrl: bm.config.cdpUrl });
+          }
+          case "tabs": {
+            const tabs = await bm.listTabs();
+            return okJson({ count: tabs.length, tabs });
+          }
+          case "navigate": {
+            if (!args.url) throw new Error("Provide 'url' for navigate.");
+            return okJson(await bm.navigate(args.url, { tabId: args.tab_id }));
+          }
+          case "snapshot": {
+            return okJson(await bm.snapshot(args.tab_id));
+          }
+          case "extract_text": {
+            return okJson(
+              await bm.extractText({
+                tabId: args.tab_id,
+                selector: args.selector,
+                maxChars: args.max_chars,
+              })
+            );
+          }
+          case "click": {
+            const parsedRef = args.ref !== undefined ? Number(String(args.ref).replace(/^e/i, "")) : undefined;
+            return okJson(
+              await bm.click({
+                tabId: args.tab_id,
+                selector: args.selector,
+                ref: Number.isFinite(parsedRef) ? parsedRef : undefined,
+                confirmWrite: args.confirm_write,
+              })
+            );
+          }
+          case "type": {
+            if (args.text === undefined) throw new Error("Provide 'text' for type.");
+            const parsedRef = args.ref !== undefined ? Number(String(args.ref).replace(/^e/i, "")) : undefined;
+            return okJson(
+              await bm.type({
+                tabId: args.tab_id,
+                selector: args.selector,
+                ref: Number.isFinite(parsedRef) ? parsedRef : undefined,
+                text: args.text,
+                confirmWrite: args.confirm_write,
+              })
+            );
+          }
+          case "press": {
+            if (!args.key) throw new Error("Provide 'key' for press.");
+            return okJson(
+              await bm.press({
+                tabId: args.tab_id,
+                key: args.key,
+                confirmWrite: args.confirm_write,
+              })
+            );
+          }
+          case "scroll": {
+            return okJson(
+              await bm.scroll({
+                tabId: args.tab_id,
+                deltaY: args.delta_y ?? 500,
+              })
+            );
+          }
+          case "screenshot": {
+            const shot = await bm.screenshot({
+              tabId: args.tab_id,
+              fullPage: args.full_page,
+            });
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: JSON.stringify({ ok: true, tabId: shot.tabId, mimeType: shot.mimeType }),
+                },
+                {
+                  type: "image" as const,
+                  data: shot.dataBase64,
+                  mimeType: shot.mimeType,
+                },
+              ],
+            };
+          }
+          case "evaluate": {
+            if (!args.expression) throw new Error("Provide 'expression' for evaluate.");
+            return okJson(
+              await bm.evaluate({
+                tabId: args.tab_id,
+                expression: args.expression,
+                confirmWrite: args.confirm_write,
+              })
+            );
+          }
+          case "close_tab": {
+            return okJson(await bm.closeTab(args.tab_id));
+          }
+        }
+      } catch (err) {
+        return errResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "local_desktop_action",
+    {
+      title: "Unified Local Desktop (Omni-Desktop)",
+      description:
+        "Observe and control native desktop windows via omni-desktop CLI directly from /agent/mcp (windows, observe, act, status, hud, policy).",
+      inputSchema: {
+        action: z
+          .enum(["windows", "observe", "act", "status", "hud", "policy"])
+          .describe("Omni-Desktop command group."),
+        mode: z.enum(["windows", "tree", "ocr", "screenshot", "hybrid"]).optional().describe("Observe mode."),
+        window: z.string().optional().describe("Target window title/process substring or ref."),
+        desktop_action: z
+          .string()
+          .optional()
+          .describe("Action for action='act' (e.g. click, type, find_and_act, hotkey, macro_run, wait_until_stable)."),
+        target: z.string().optional().describe("Target ref (e1), grid:C4, or x,y."),
+        query: z.string().optional().describe("Semantic query for find_and_act / wait_for."),
+        text: z.string().optional().describe("Text for type."),
+        keys: z.string().optional().describe("Comma-separated hotkey list, e.g. ctrl,s."),
+        macro_name: z.string().optional().describe("Macro name for macro_run."),
+        dry_run: z.boolean().optional().describe("Preview target & Policy Gate without OS input."),
+        verify_after: z.boolean().optional().describe("Verify UI frame changed after action."),
+        hud_state: z.enum(["status", "on", "off", "toggle"]).optional().describe("HUD state for action='hud'."),
+        status_cmd: z
+          .enum(["health", "policy", "macros", "recordings", "media_doctor", "audit"])
+          .optional()
+          .describe("Status subcommand for action='status'."),
+      },
+      annotations: writeAnnotations,
+    },
+    async (args) => {
+      try {
+        const cliArgs: string[] = [];
+        switch (args.action) {
+          case "windows":
+            cliArgs.push("windows", "--json");
+            break;
+          case "observe":
+            cliArgs.push("observe", "--mode", args.mode ?? "tree");
+            if (args.window) cliArgs.push("--window", args.window);
+            cliArgs.push("--json");
+            break;
+          case "act":
+            if (!args.desktop_action) throw new Error("Provide 'desktop_action' for action='act'.");
+            cliArgs.push("act", args.desktop_action);
+            if (args.window) cliArgs.push("--window", args.window);
+            if (args.target) cliArgs.push("--target", args.target);
+            if (args.query) cliArgs.push("--query", args.query);
+            if (args.text !== undefined) cliArgs.push("--text", args.text);
+            if (args.keys) cliArgs.push("--keys", args.keys);
+            if (args.macro_name) cliArgs.push("--macro-name", args.macro_name);
+            if (args.dry_run) cliArgs.push("--dry-run");
+            if (args.verify_after) cliArgs.push("--verify-after");
+            cliArgs.push("--json");
+            break;
+          case "status":
+            cliArgs.push("status", args.status_cmd ?? "health", "--json");
+            break;
+          case "hud":
+            cliArgs.push("hud", args.hud_state ?? "status", "--json");
+            break;
+          case "policy":
+            cliArgs.push("policy", "show", "--json");
+            break;
+        }
+        return okJson(await bridge.runOmniDesktopCli(cliArgs));
       } catch (err) {
         return errResult(err);
       }

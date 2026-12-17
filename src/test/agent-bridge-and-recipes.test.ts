@@ -114,7 +114,7 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
         body: JSON.stringify(body),
       });
 
-    // Verify 15 tools & readOnlyHint / destructiveHint annotations
+    // Verify 17 tools (15 core + unified local_browser_action & local_desktop_action) & annotations
     const listRes = await postAgent({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
     assert.equal(listRes.status, 200);
     const listJson = extractSseJson(await listRes.text()) as {
@@ -126,7 +126,9 @@ test("Gateway mounts /agent/mcp with Tool Annotations and workspace confinement 
       };
     };
     const map = new Map(listJson.result.tools.map((t) => [t.name, t]));
-    assert.equal(map.size, 15);
+    assert.equal(map.size, 17);
+    assert.ok(map.has("local_browser_action"));
+    assert.ok(map.has("local_desktop_action"));
     assert.equal(map.get("local_read_file")?.annotations?.readOnlyHint, true);
     assert.equal(map.get("local_context_snapshot")?.annotations?.readOnlyHint, true);
     assert.equal(map.get("local_search_text")?.annotations?.readOnlyHint, true);

@@ -1,4 +1,4 @@
-# local-browser-mcp
+# local-browser-mcp (`local-agent-mcp`)
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
@@ -8,7 +8,13 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24932732.svg)](https://doi.org/10.5281/zenodo.24932732)
 [![Release](https://img.shields.io/github/v/release/yangdw2024/local-browser-mcp?style=flat-square&color=2563eb&label=Release)](https://github.com/yangdw2024/local-browser-mcp/releases) [![Website](https://img.shields.io/badge/Website-Live_Portal-2563eb?style=flat-square&logo=githubpages&logoColor=white)](https://yangdw2024.github.io/local-browser-mcp/) [![Platform](https://img.shields.io/badge/platform-Windows_%7C_macOS_%7C_Linux-475569?style=flat-square)](https://yangdw2024.github.io/local-browser-mcp/) [![MCP](https://img.shields.io/badge/MCP-Compatible-10b981?style=flat-square)](glama.json)
 
-**Least-privilege MCP server & native DeepSeek Harness (DSH) bundle** that bridges AI agents (**DeepSeek Harness, OpenAI Codex, Antigravity, Doubao / Trae, Claude Code, Claude Desktop, Cursor**) to a local Chrome, Edge, or Brave browser over CDP — designed for **local assistance on sessions you have already legitimately logged into and authorized** (such as university library portals, WebVPN, and academic publishers).
+**Cloud AI Reverse-Control Gateway & Least-Privilege Browser/Agent/Desktop MCP (`local-agent-mcp` / `local-browser-mcp`)** — Connect **Gemini Web/Mobile, ChatGPT, and Claude** (using your existing cloud subscription, **0 local LLM cost**) to a **single unified `/agent/mcp` OAuth 2.1 endpoint** on your workstation:
+
+- **Sandboxed Multi-Workspace Files & Git**: Read, diff-edit (`local_edit_file`), ripgrep-search (`local_search_text`), inspect Git (`local_git_inspect`), and batch-execute (`local_batch_exec`).
+- **Async Local CLI Agent Dispatch**: Delegate coding/refactoring to **`codex`**, **`claude`**, **`dsh`**, **`agy`**, **`gemini`**, **`opencode`**, or **`shell`** with heavy-concurrency queueing and completion notifications.
+- **Unified Real Browser Control (`local_browser_action`)**: Directly control your local Chrome, Edge, or Brave over CDP (`navigate`, `snapshot`, `extract_text`, `click`, `type`, `screenshot`, `evaluate`) — **no separate `/browser/mcp` connection required**.
+- **Unified Native Desktop Control (`local_desktop_action`)**: Observe and operate native desktop windows via `omni-desktop` CLI (`windows`, `observe`, `act`, `hud`, `policy`) with dry-run & Policy Gate.
+- **Also mounts dedicated sub-routes** (`/browser/mcp`, `/desktop/mcp`, plus hot-mountable `stdio` MCP upstreams in `gateway.json`) and works natively with **DeepSeek Harness (DSH), OpenAI Codex, Antigravity 2.0, Claude Code, and Cursor**.
 
 ![Antigravity 2.0 Sidecar & OAuth 2.1 Multi-Client Gateway Demo](docs/media/demo.gif)
 

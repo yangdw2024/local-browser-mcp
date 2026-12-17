@@ -536,6 +536,7 @@ export async function startMcpGateway(
         maxConcurrentHeavy: gatewayConfig.maxConcurrentHeavy,
         toolAnnotationMode: gatewayConfig.toolAnnotationMode ?? "strict",
         notifier,
+        browserManager,
         tasksStorePath:
           gatewayConfig.tasksStorePath === "memory"
             ? null

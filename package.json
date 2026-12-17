@@ -1,7 +1,7 @@
 {
   "name": "local-browser-mcp",
-  "version": "1.0.2",
-  "description": "Universal MCP server, Antigravity 2.0 native plugin & DSH bundle that connects AI agents (Antigravity, DSH, Codex, Doubao/Trae, Claude, Cursor) to your real local Chrome/Edge/Brave browser via CDP and exposes an OAuth 2.1 Gemini Web Reverse-Control Gateway (/agent/mcp + /browser/mcp).",
+  "version": "1.1.0",
+  "description": "Unified Local Agent & Browser Control Plane (local-agent-mcp / local-browser-mcp): OAuth 2.1 Reverse-Control Gateway connecting Gemini, ChatGPT & Claude to your local files, Codex/DSH/AGY CLIs, real Chrome/Edge/Brave via CDP, and Omni-Desktop GUI.",
   "keywords": [
     "mcp",
     "model-context-protocol",
@@ -20,7 +20,11 @@
     "doubao",
     "claude-code",
     "cursor",
-    "ai-agent"
+    "ai-agent",
+    "local-agent-mcp",
+    "gemini-connected-apps",
+    "oauth2-mcp",
+    "remote-computer-use"
   ],
   "homepage": "https://github.com/yangdw2024/local-browser-mcp#readme",
   "bugs": {
@@ -38,7 +42,8 @@
     "dsh": ">=0.2.2-rc.1 <0.4.0-0"
   },
   "bin": {
-    "local-browser-mcp": "dist/cli.js"
+    "local-browser-mcp": "dist/cli.js",
+    "local-agent-mcp": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
