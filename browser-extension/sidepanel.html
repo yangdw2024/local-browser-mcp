@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Browser &amp; Agent Bridge</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="Logo" class="logo" />
+        <div>
+          <div class="title">Local Agent Bridge</div>
+          <div class="subtitle">Chrome &amp; Edge 通用本地桥接</div>
+        </div>
+      </div>
+      <div class="status-group">
+        <span id="statusBadge" class="badge offline">未连接</span>
+        <button id="refreshBtn" class="icon-btn" title="刷新状态">↻</button>
+      </div>
+    </header>
+
+    <section id="pairingCard" class="card">
+      <div class="card-head">
+        <span>本地网关连接 (127.0.0.1)</span>
+        <button id="togglePairBtn" class="link-btn">折叠</button>
+      </div>
+      <div id="pairingBody" class="pairing-body">
+        <div class="row">
+          <label class="field small">
+            <span>端口</span>
+            <input id="portInput" type="number" value="8768" min="1" max="65535" />
+          </label>
+          <label class="field grow">
+            <span>Admin Token (运行 gateway token 获取)</span>
+            <input id="tokenInput" type="password" placeholder="粘贴 X-Gateway-Admin-Token" />
+          </label>
+        </div>
+        <div class="actions">
+          <button id="connectBtn" class="btn primary">连接并保存</button>
+          <button id="clearTokenBtn" class="btn ghost">清除</button>
+        </div>
+        <div id="connectMsg" class="hint"></div>
+      </div>
+    </section>
+
+    <section id="workspaceBar" class="card hidden">
+      <div class="row space-between">
+        <div class="grow">
+          <div class="label-sm">当前工作区 (Active Workspace)</div>
+          <select id="workspaceSelect" class="select"></select>
+        </div>
+        <button id="killSwitchBtn" class="btn danger-outline" title="紧急熔断所有路由并终止任务">急停</button>
+      </div>
+      <div class="quick-copy">
+        <button id="copyAgentUrlBtn" class="chip-btn">复制 /agent/mcp</button>
+        <button id="copyBrowserUrlBtn" class="chip-btn">复制 /browser/mcp</button>
+        <button id="copyPasscodeBtn" class="chip-btn">复制口令</button>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="bridge">网页 AI 桥接</button>
+      <button class="tab" data-tab="gateway">路由与审计</button>
+    </nav>
+
+    <main id="tab-bridge" class="tab-panel active">
+      <section class="card">
+        <div class="row space-between">
+          <div>
+            <div class="label-sm">当前活跃标签页</div>
+            <div id="activeSiteLabel" class="site-name">未检测到网页 AI</div>
+          </div>
+          <div class="actions">
+            <button id="grantSiteBtn" class="btn secondary hidden">授权当前站点</button>
+            <button id="attachTabBtn" class="btn secondary">连接当前页</button>
+          </div>
+        </div>
+        <div id="bridgeMsg" class="hint"></div>
+        <div class="switches">
+          <label class="switch">
+            <input id="autoSendCheck" type="checkbox" checked />
+            <span>注入后自动点击发送</span>
+          </label>
+          <label class="switch">
+            <input id="autoReadCheck" type="checkbox" checked />
+            <span>自动执行只读工具并回传</span>
+          </label>
+          <label class="switch warn">
+            <input id="autoWriteCheck" type="checkbox" />
+            <span>信任模式：写文件/命令也自动放行</span>
+          </label>
+        </div>
+        <div class="row space-between">
+          <label class="field small">
+            <span>自动回传轮次上限</span>
+            <input id="maxRoundsInput" type="number" value="30" min="1" max="200" />
+          </label>
+          <button id="resetRoundsBtn" class="chip-btn">重置轮次计数</button>
+        </div>
+        <div class="actions">
+          <button id="injectProtocolBtn" class="btn primary grow">1. 注入桥接协议 + 工作区概览</button>
+          <button id="scanToolsBtn" class="btn secondary">扫描回复</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span>2. 快速投喂本地上下文</span>
+        </div>
+        <div class="row">
+          <input id="contextPathInput" class="input grow" type="text" placeholder="相对路径，如 package.json 或 src/index.ts" />
+          <button id="feedFileBtn" class="btn secondary">读取投喂</button>
+        </div>
+        <div class="quick-copy">
+          <button id="feedTreeBtn" class="chip-btn">投喂目录树</button>
+          <button id="feedGitStatusBtn" class="chip-btn">投喂 Git Status</button>
+          <button id="feedGitDiffBtn" class="chip-btn">投喂 Git Diff</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row space-between">
+          <span class="card-head-text">3. 检测到的工具调用 (<span id="queueCount">0</span>)</span>
+          <button id="clearQueueBtn" class="link-btn">清空记录</button>
+        </div>
+        <div id="toolQueue" class="queue-list">
+          <div class="empty">当网页 AI 输出 &lt;local_tool&gt; 指令时，会在这里显示执行卡片。</div>
+        </div>
+      </section>
+    </main>
+
+    <main id="tab-gateway" class="tab-panel">
+      <section class="card">
+        <div class="card-head">
+          <span>已挂载 MCP 路由</span>
+          <span id="publicUrlText" class="mono-sm"></span>
+        </div>
+        <div id="routesList" class="routes-list"></div>
+      </section>
+
+      <section class="card">
+        <div class="row space-between">
+          <span class="card-head-text">最近审计日志</span>
+          <button id="refreshAuditBtn" class="link-btn">刷新</button>
+        </div>
+        <div id="auditList" class="audit-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="sidepanel.js" type="module"></script>
+</body>
+</html>

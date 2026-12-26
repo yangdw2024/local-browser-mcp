@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| `v0.12.1` (`main`) | :white_check_mark: |
+| `v1.1.x` (`main`) | :white_check_mark: |
 | Older releases | :x: |
 
 ## Security Baseline

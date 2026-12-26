@@ -6,6 +6,8 @@ import {
   evaluateUrlPolicy,
   evaluateWriteOperation,
   getDefaultSecurityPolicy,
+  matchHostnamePattern,
+  normalizeHostname,
   sanitizeSnapshotResult,
   sanitizeUntrustedWebText,
 } from "../security.js";
@@ -191,3 +193,50 @@ test("research profile directory and recovery guidance are well-formed", () => {
   assert.match(guidance, /edge:\/\/inspect\/#remote-debugging/);
   assert.match(guidance, /launch --research --channel edge/);
 });
+
+test("hostname normalization blocks FQDN trailing-dot and IPv4-mapped IPv6 bypasses", () => {
+  assert.equal(normalizeHostname("Mail.Google.Com."), "mail.google.com");
+  assert.equal(normalizeHostname("my.1password.com..."), "my.1password.com");
+  assert.equal(normalizeHostname("[::ffff:a9fe:a9fe]"), "169.254.169.254");
+  assert.equal(normalizeHostname("[::ffff:169.254.169.254]"), "169.254.169.254");
+  assert.equal(normalizeHostname("[0:0:0:0:0:ffff:a9fe:a9fe]"), "169.254.169.254");
+  assert.equal(normalizeHostname("[::ffff:6464:64c8]"), "100.100.100.200");
+  assert.equal(normalizeHostname("[fd00:ec2::254]"), "fd00:ec2::254");
+
+  assert.equal(matchHostnamePattern("mail.google.com.", "mail.google.com"), true);
+  assert.equal(matchHostnamePattern("my.1password.com.", "*.1password.com"), true);
+
+  const policy = getDefaultSecurityPolicy();
+  const bypassAttempts = [
+    "https://mail.google.com./",
+    "https://mail.google.com./mail/u/0/#inbox",
+    "https://my.1password.com./",
+    "https://vault.bitwarden.com./",
+    "https://github.com./settings/tokens",
+    "http://metadata.google.internal./computeMetadata/v1/",
+    "http://metadata.goog./",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+    "http://[0:0:0:0:0:ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:100.100.100.200]/latest/meta-data/",
+    "http://[::ffff:169.254.170.2]/v2/credentials",
+    "http://[fd00:ec2::254]/latest/meta-data/",
+  ];
+
+  for (const url of bypassAttempts) {
+    const res = evaluateUrlPolicy(url, policy);
+    assert.equal(res.allowed, false, `Expected bypass URL ${url} to be blocked, got allowed`);
+  }
+
+  // User-configured denylist also resists trailing dots and IPv4-mapped IPv6
+  const customDeny = getDefaultSecurityPolicy({
+    denylist: ["internal.corp.example", "10.0.0.1"],
+  });
+  assert.equal(evaluateUrlPolicy("https://internal.corp.example./admin", customDeny).allowed, false);
+  assert.equal(evaluateUrlPolicy("http://[::ffff:10.0.0.1]/secret", customDeny).allowed, false);
+
+  // Legitimate trailing-dot academic domain still works in research-strict allowlist
+  const strict = getDefaultSecurityPolicy({ mode: "research-strict" });
+  assert.equal(evaluateUrlPolicy("https://arxiv.org./abs/2501.00001", strict).allowed, true);
+});
+

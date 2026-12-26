@@ -201,6 +201,23 @@ export interface GatewayUpstreamConfig {
   requestTimeoutMs?: number;
 }
 
+export interface GatewayToolProfileConfig {
+  /** Profile id exposed as /<id>/mcp (must not collide with browser/agent/upstream route slugs) */
+  id: string;
+  /** Human-readable label shown in the control plane */
+  label?: string;
+  /** Disable a profile without deleting its config (default: true) */
+  enabled?: boolean;
+  /** Source MCP routes to aggregate tools from, e.g. ["/agent/mcp", "/browser/mcp"] (default: ["/agent/mcp"]) */
+  sources?: string[];
+  /** Optional tool name allow globs (supports "*"), e.g. ["local_*", "agent_*"] */
+  includeTools?: string[];
+  /** Optional tool name deny globs (supports "*"), applied after includeTools */
+  excludeTools?: string[];
+  /** Optional profile-level instructions returned to MCP clients */
+  instructions?: string;
+}
+
 export type WorkspacePolicy = "read-only" | "code-edit" | "full-cli";
 export type ToolAnnotationMode = "strict" | "trusted";
 export type NotifierWebhookKind = "generic" | "feishu" | "dingtalk" | "wecom" | "telegram" | "serverchan";
@@ -257,8 +274,10 @@ export interface GatewayConfig {
   pidFilePath?: string;
   /** Optional custom path for structured audit.jsonl (set "memory" to disable disk audit in tests) */
   auditLogPath?: string;
-  /** Additional local stdio MCP servers routed by path /<route>/mcp */
+  /** Extra stdio MCP servers routed by path /<route>/mcp */
   upstreams: GatewayUpstreamConfig[];
+  /** Curated virtual MCP routes aggregating a filtered subset of tools from one or more source routes */
+  toolProfiles?: GatewayToolProfileConfig[];
 }
 
 export interface ServerConfig {

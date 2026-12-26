@@ -2,6 +2,16 @@
 
 All notable changes to **local-browser-mcp** are documented in this file.
 
+## [v1.1.1]
+
+- **Security fix (`src/security.ts`)**: Added shared `normalizeHostname()` normalization across `evaluateUrlPolicy()`, `matchDomainOrUrlPattern()`, and `matchHostnamePattern()` to strip FQDN trailing root dots (`.`), remove IPv6 literal brackets (`[...]`), and unwrap IPv4-mapped IPv6 literals (`::ffff:a9fe:a9fe` / `::ffff:169.254.169.254`) into canonical IPv4 before checking `METADATA_HOSTS` and allow/deny domain rules. Added AWS IPv6 (`fd00:ec2::254`) and ECS (`169.254.170.2`) metadata hosts plus regression tests.
+- **Security governance**: Enabled GitHub Private Vulnerability Reporting and updated `SECURITY.md` supported versions to `v1.1.x`.
+- **Chrome & Edge Side Panel Extension (`browser-extension/`)**: Manifest V3 Side Panel control plane (workspace switcher, per-route toggles, Kill Switch, live audit log, URL/passcode copy) plus a universal `<local_tool>` ReAct bridge for web AIs without MCP support (DeepSeek, Doubao, Kimi, Qwen/Tongyi, Gemini, ChatGPT, Claude, Grok, Perplexity, generic fallback).
+- **Loopback `/_admin/*` control API extensions**: `/_admin/agent/tools` and `/_admin/agent/call` (in-process InMemory MCP, no public tunnel), plus `chrome-extension://` / `extension://` CORS allowlist for side panel origins.
+- **Persistent admin token**: `gateway-secret.json` now stores both OAuth passcode and `adminToken`; new `gateway token [--json]` command prints live tokens and MCP URLs for the side panel pairing flow.
+- **Curated Tool Profiles (`/<id>/mcp`)**: aggregate and glob-filter tools from `/agent/mcp`, `/browser/mcp` or any upstream route; managed via `gateway profile list|add|remove`.
+- **Web connector onboarding**: `gateway connector chatgpt|claude [--route ...] [--open] [--json]` prints step-by-step MCP connector setup guides for ChatGPT and Claude web.
+
 ## [v0.12.1]
 
 - Initial / latest documented release of **local-browser-mcp**: Least-privilege MCP server & DSH bundle connecting AI agents (DSH, Codex, Antigravity, Doubao/Trae, Claude, Cursor) to an isolated Research Profile or your local Chrome/Edge/Brave over CDP — with domain allowlists, write guards, and prompt-injection defense

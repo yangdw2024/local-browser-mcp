@@ -116,6 +116,45 @@ Gemini Developer Mode（Connected Apps）是云端 MCP Client，强制要求 **�
 
 ---
 
+### 方式五：Chrome / Edge 侧边栏扩展（桥接所有网页端 AI）+ 精简工具 Profile
+
+仓库内置可加载的 Manifest V3 Side Panel 扩展（`browser-extension/`），同一份代码原生兼容 **Google Chrome 114+** 与 **Microsoft Edge 114+**：
+
+1. 把网关安装为开机常驻后台任务（关闭 IDE / 终端也不掉线）：
+   ```bash
+   local-browser-mcp gateway autostart install
+   ```
+2. 打开 `chrome://extensions`（Chrome）或 `edge://extensions`（Edge）→ 开启 **开发者模式** → **加载已解压的扩展程序** → 选择本包的 `browser-extension/` 目录。
+3. 运行 `local-browser-mcp gateway token`，把输出的 `adminToken` 粘贴进侧边栏 → 点 **连接并保存**。
+
+侧边栏能力：
+- **控制总台**：连接状态、工作区一键切换、路由开关、紧急熔断（Kill Switch）、实时审计日志，以及一键复制 `/agent/mcp`、`/browser/mcp` 公网地址与 OAuth 口令。
+- **通用网页 AI 桥接**（覆盖不支持 MCP 的网页端：DeepSeek、豆包、Kimi、通义千问、Gemini、ChatGPT、Claude、Grok、Perplexity 及任意网页通用降级）：一键注入 `<local_tool name="...">{...}</local_tool>` ReAct 协议与工作区概览；可把本地上下文（指定文件、目录树、Git Status / Diff）直接投喂进对话；检测到的 `<local_tool>` 调用以审批卡片呈现——只读工具可自动执行并回填 `<local_tool_result>`，写入/命令默认需点击批准（或按需开启会话级信任开关）。
+- 仅访问本机回环 `127.0.0.1`；`/_admin/*` 强制校验 `X-Gateway-Admin-Token`，且仅对 `chrome-extension://` / `extension://` 来源放行 CORS。
+
+**精简工具 Profile（`/<id>/mcp`）**——避免云端连接器一次看到过多工具：
+
+```bash
+# 查看已配置 Profile（每个 Profile 都是一条独立 MCP 路由）
+local-browser-mcp gateway profile list
+# 新增 Profile：仅暴露 /agent/mcp 中匹配 local_* 或 agent_* 的工具
+local-browser-mcp gateway profile add coding-minimal --sources /agent/mcp --include "local_*,agent_*" --label "Coding Minimal"
+# 重启网关进程后生效，公网地址为 https://YOUR_HOST/coding-minimal/mcp
+```
+
+Profile 可聚合一个或多个源路由（`/agent/mcp`、`/browser/mcp` 或任意 `/<upstream>/mcp`），支持包含/排除通配符过滤，仍受网关 OAuth/Bearer 鉴权、Kill Switch 与审计日志约束。
+
+**ChatGPT / Claude 网页端一键连接引导**：
+
+```bash
+local-browser-mcp gateway connector chatgpt --route /coding-minimal/mcp --open
+local-browser-mcp gateway connector claude  --route /agent/mcp
+```
+
+命令会输出（或 `--json` 返回）包含准确 MCP 地址、认证方式、OAuth 回调说明与设置页直达链接的分步指引，配合既有 `/oauth/authorize` 本地口令同意页完成授权。
+
+---
+
 ## 架构与生态边界
 
 ![架构图](./docs/preview.svg)

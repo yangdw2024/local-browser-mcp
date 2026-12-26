@@ -124,6 +124,45 @@ Gemini Developer Mode is a cloud MCP client that requires **stateless Streamable
 
 ---
 
+### Option 5: Chrome & Edge Side Panel Extension (Bridge Every Web AI) + Curated Tool Profiles
+
+A ready-to-load Manifest V3 Side Panel extension lives in `browser-extension/` and runs identically in **Google Chrome 114+** and **Microsoft Edge 114+**:
+
+1. Install the gateway as an always-on background task (survives closing the IDE / terminal):
+   ```bash
+   local-browser-mcp gateway autostart install
+   ```
+2. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge), enable **Developer mode**, choose **Load unpacked**, and select the `browser-extension/` folder from this package.
+3. Run `local-browser-mcp gateway token` and paste the printed `adminToken` into the side panel → **连接并保存 (Connect & Save)**.
+
+What the side panel gives you:
+- **Control plane**: connection status, one-click workspace switcher, per-route toggles, emergency **Kill Switch**, live audit log, copy `/agent/mcp` & `/browser/mcp` URLs + OAuth passcode.
+- **Universal Web AI bridge** for sites without MCP support (DeepSeek, Doubao, Kimi, Qwen/Tongyi, Gemini, ChatGPT, Claude, Grok, Perplexity, plus generic fallback): one click injects the `<local_tool name="...">{...}</local_tool>` ReAct protocol and workspace overview; local context (`package.json`, directory tree, `git status/diff`) can be fed into the chat; detected `<local_tool>` calls surface as approval cards — read-only tools can auto-execute and reply with `<local_tool_result>`, while writes/commands require approval unless the session trust toggle is enabled.
+- Only loopback (`127.0.0.1`) is contacted; `/_admin/*` requires the `X-Gateway-Admin-Token` header and accepts CORS only from `chrome-extension://` / `extension://` origins.
+
+**Curated Tool Profiles (`/<id>/mcp`)** — keep cloud connector tool lists focused:
+
+```bash
+# List profiles (each profile is exposed as its own MCP route)
+local-browser-mcp gateway profile list
+# Add a profile: only /agent/mcp tools matching local_* or agent_*
+local-browser-mcp gateway profile add coding-minimal --sources /agent/mcp --include "local_*,agent_*" --label "Coding Minimal"
+# Restart the gateway process afterwards; the profile is live at https://YOUR_HOST/coding-minimal/mcp
+```
+
+Profiles aggregate tools from one or more source routes (`/agent/mcp`, `/browser/mcp`, or any `/<upstream>/mcp`), filter by include/exclude globs, still require gateway OAuth/bearer auth, and keep the same Kill Switch and audit trail.
+
+**One-click connector onboarding (ChatGPT / Claude web)**:
+
+```bash
+local-browser-mcp gateway connector chatgpt --route /coding-minimal/mcp --open
+local-browser-mcp gateway connector claude  --route /agent/mcp
+```
+
+Both print (or `--json` emit) a step-by-step guide with the exact MCP URL, auth mode, OAuth callback notes and settings deep link, working with the existing `/oauth/authorize` local passcode consent page.
+
+---
+
 ## Architecture & Ecosystem Boundary
 
 ![Architecture](./docs/preview.svg)

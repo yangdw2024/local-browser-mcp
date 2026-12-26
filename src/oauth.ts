@@ -301,28 +301,56 @@ export function writeFileAtomicSync(filePath: string, content: string, mode = 0o
 
 interface PersistedSecretFile {
   version: 1;
-  oauthPasscode: string;
+  oauthPasscode?: string;
+  adminToken?: string;
   updatedAt: string;
 }
 
-export function loadPersistedPasscode(secretPath: string = getDefaultOAuthSecretPath()): string | null {
-  if (!secretPath || !fs.existsSync(secretPath)) return null;
+function readSecretFileRaw(secretPath: string): Partial<PersistedSecretFile> {
+  if (!secretPath || !fs.existsSync(secretPath)) return {};
   try {
     const parsed = JSON.parse(fs.readFileSync(secretPath, "utf8")) as Partial<PersistedSecretFile>;
-    if (typeof parsed.oauthPasscode === "string" && parsed.oauthPasscode.trim().length >= 6) {
-      return parsed.oauthPasscode.trim();
-    }
+    return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
-    // ignore corrupt secret file
+    return {};
+  }
+}
+
+export function loadPersistedPasscode(secretPath: string = getDefaultOAuthSecretPath()): string | null {
+  const parsed = readSecretFileRaw(secretPath);
+  if (typeof parsed.oauthPasscode === "string" && parsed.oauthPasscode.trim().length >= 6) {
+    return parsed.oauthPasscode.trim();
   }
   return null;
 }
 
 export function savePersistedPasscode(passcode: string, secretPath: string = getDefaultOAuthSecretPath()): void {
   if (!secretPath) return;
+  const existing = readSecretFileRaw(secretPath);
   const payload: PersistedSecretFile = {
     version: 1,
+    ...(typeof existing.adminToken === "string" ? { adminToken: existing.adminToken } : {}),
     oauthPasscode: passcode,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileAtomicSync(secretPath, JSON.stringify(payload, null, 2) + "\n", 0o600);
+}
+
+export function loadPersistedAdminToken(secretPath: string = getDefaultOAuthSecretPath()): string | null {
+  const parsed = readSecretFileRaw(secretPath);
+  if (typeof parsed.adminToken === "string" && parsed.adminToken.trim().length >= 16) {
+    return parsed.adminToken.trim();
+  }
+  return null;
+}
+
+export function savePersistedAdminToken(adminToken: string, secretPath: string = getDefaultOAuthSecretPath()): void {
+  if (!secretPath) return;
+  const existing = readSecretFileRaw(secretPath);
+  const payload: PersistedSecretFile = {
+    version: 1,
+    ...(typeof existing.oauthPasscode === "string" ? { oauthPasscode: existing.oauthPasscode } : {}),
+    adminToken,
     updatedAt: new Date().toISOString(),
   };
   writeFileAtomicSync(secretPath, JSON.stringify(payload, null, 2) + "\n", 0o600);

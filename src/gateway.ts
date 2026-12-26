@@ -7,6 +7,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
@@ -14,22 +15,54 @@ import {
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
+  type CallToolResult,
+  type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { createAgentBridgeMcpServer, LocalAgentBridgeManager } from "./agent-bridge.js";
 import { AuditLedger, extractRpcAuditMeta, getDefaultAuditLogPath } from "./audit-log.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { createDefaultConfig, createMcpServer, PACKAGE_VERSION } from "./mcp-server.js";
 import { TaskNotifier } from "./notifier.js";
-import { HttpAuthController, isLoopbackAddress, writeFileAtomicSync } from "./oauth.js";
+import {
+  getDefaultOAuthSecretPath,
+  HttpAuthController,
+  isLoopbackAddress,
+  loadPersistedAdminToken,
+  savePersistedAdminToken,
+  writeFileAtomicSync,
+} from "./oauth.js";
 import {
   HttpPayloadError,
   isHostAllowedForHttp,
   isOriginAllowedForHttp,
   readJsonBody,
 } from "./transports.js";
-import type { GatewayConfig, GatewayUpstreamConfig, ServerConfig } from "./types.js";
+import type { GatewayConfig, GatewayToolProfileConfig, GatewayUpstreamConfig, ServerConfig } from "./types.js";
 
 const ROUTE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+function compileToolGlob(pattern: string): RegExp {
+  const escaped = pattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+/** Evaluate whether a tool name is exposed by a gateway tool profile (include globs then exclude globs). */
+export function isToolAllowedByProfile(
+  toolName: string,
+  profile: Pick<GatewayToolProfileConfig, "includeTools" | "excludeTools">
+): boolean {
+  const include = (profile.includeTools ?? []).map((p) => p.trim()).filter(Boolean);
+  if (include.length > 0 && !include.some((p) => compileToolGlob(p).test(toolName))) return false;
+  const exclude = (profile.excludeTools ?? []).map((p) => p.trim()).filter(Boolean);
+  if (exclude.some((p) => compileToolGlob(p).test(toolName))) return false;
+  return true;
+}
+
+export function normalizeProfileSourceRoute(raw: string): string {
+  const trimmed = raw.trim();
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withSlash.endsWith("/mcp") ? withSlash : `${withSlash.replace(/\/+$/, "")}/mcp`;
+}
 
 const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-for",
@@ -86,7 +119,7 @@ export interface GatewayPidRecord {
 
 export interface RouteRuntimeState {
   route: string;
-  kind: "browser" | "agent" | "upstream";
+  kind: "browser" | "agent" | "upstream" | "profile";
   label: string;
   enabled: boolean;
   leaseExpiresAt: number | null;
@@ -486,12 +519,32 @@ export async function startMcpGateway(
   const mountAgent = Boolean(gatewayConfig.mountAgent);
   const legacyRootAlias = Boolean(gatewayConfig.legacyRootAlias);
   const adminControlEnabled = gatewayConfig.adminControl !== false;
-  const adminToken = crypto.randomBytes(24).toString("base64url");
+  const isEphemeralTestPort = gatewayConfig.port === 0;
+  const effectivePidPath =
+    !adminControlEnabled || gatewayConfig.pidFilePath === "none"
+      ? null
+      : gatewayConfig.pidFilePath
+        ? gatewayConfig.pidFilePath
+        : isEphemeralTestPort
+          ? null
+          : getDefaultGatewayPidPath();
+  const effectiveAdminSecretPath =
+    !adminControlEnabled || isEphemeralTestPort || !effectivePidPath || gatewayConfig.auth.oauthSecretPath === "memory"
+      ? null
+      : gatewayConfig.auth.oauthSecretPath || getDefaultOAuthSecretPath();
+  const persistedAdminToken = effectiveAdminSecretPath ? loadPersistedAdminToken(effectiveAdminSecretPath) : null;
+  const adminToken = persistedAdminToken ?? crypto.randomBytes(24).toString("base64url");
+  if (effectiveAdminSecretPath && !persistedAdminToken) {
+    try {
+      savePersistedAdminToken(adminToken, effectiveAdminSecretPath);
+    } catch {
+      // Non-fatal: continue with in-memory adminToken
+    }
+  }
   const startedAtMs = Date.now();
   const startedAtIso = new Date(startedAtMs).toISOString();
   let killSwitchActive = false;
 
-  const isEphemeralTestPort = gatewayConfig.port === 0;
   const effectiveAuditPath =
     gatewayConfig.auditLogPath === "memory"
       ? null
@@ -501,15 +554,6 @@ export async function startMcpGateway(
           ? null
           : getDefaultAuditLogPath();
   const audit = new AuditLedger({ filePath: effectiveAuditPath });
-
-  const effectivePidPath =
-    !adminControlEnabled || gatewayConfig.pidFilePath === "none"
-      ? null
-      : gatewayConfig.pidFilePath
-        ? gatewayConfig.pidFilePath
-        : isEphemeralTestPort
-          ? null
-          : getDefaultGatewayPidPath();
 
   const auth = new HttpAuthController({
     ...gatewayConfig.auth,
@@ -654,6 +698,45 @@ export async function startMcpGateway(
     });
   }
 
+  const toolProfiles = new Map<string, GatewayToolProfileConfig>();
+  for (const rawProfile of gatewayConfig.toolProfiles ?? []) {
+    if (rawProfile.enabled === false) continue;
+    const profileId = String(rawProfile.id ?? "").trim().toLowerCase();
+    if (!ROUTE_SLUG_RE.test(profileId)) {
+      throw new Error(`Invalid tool profile id "${rawProfile.id}". Must match ${ROUTE_SLUG_RE}.`);
+    }
+    if (toolProfiles.has(profileId)) {
+      throw new Error(`Duplicate tool profile id "${profileId}".`);
+    }
+    if ((profileId === "browser" && mountBrowser) || (profileId === "agent" && mountAgent) || upstreams.has(profileId)) {
+      throw new Error(`Tool profile id "${profileId}" collides with an existing route slug.`);
+    }
+    const sources = (rawProfile.sources && rawProfile.sources.length > 0 ? rawProfile.sources : ["/agent/mcp"]).map(
+      normalizeProfileSourceRoute
+    );
+    for (const sourceRoute of sources) {
+      const known =
+        (sourceRoute === "/agent/mcp" && mountAgent) ||
+        (sourceRoute === "/browser/mcp" && mountBrowser) ||
+        (sourceRoute.endsWith("/mcp") && upstreams.has(sourceRoute.slice(1, -4)));
+      if (!known) {
+        throw new Error(`Tool profile "${profileId}" references unknown source route "${sourceRoute}".`);
+      }
+    }
+    toolProfiles.set(profileId, { ...rawProfile, id: profileId, sources });
+    routeStates.set(`/${profileId}/mcp`, {
+      route: `/${profileId}/mcp`,
+      kind: "profile",
+      label: rawProfile.label || `Tool Profile (${profileId})`,
+      enabled: true,
+      leaseExpiresAt: null,
+      requestCount: 0,
+      errorCount: 0,
+      lastCallAt: null,
+      lastLatencyMs: null,
+    });
+  }
+
   const exposedRoutes: string[] = [];
   if (mountBrowser) {
     if (legacyRootAlias) exposedRoutes.push("/mcp");
@@ -663,6 +746,9 @@ export async function startMcpGateway(
     exposedRoutes.push("/agent/mcp");
   }
   for (const slug of upstreams.keys()) {
+    exposedRoutes.push(`/${slug}/mcp`);
+  }
+  for (const slug of toolProfiles.keys()) {
     exposedRoutes.push(`/${slug}/mcp`);
   }
 
@@ -697,7 +783,7 @@ export async function startMcpGateway(
     httpAuth: { ...gatewayConfig.auth, publicUrl: gatewayConfig.auth.publicUrl ?? gatewayConfig.publicUrl },
   };
 
-  const sendJson = (res: http.ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) => {
+  const sendBaseJson = (res: http.ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) => {
     res.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
@@ -705,15 +791,169 @@ export async function startMcpGateway(
     });
     res.end(JSON.stringify(payload));
   };
+  const sendJson = sendBaseJson;
 
   let closeGateway: () => Promise<void> = async () => {};
+
+  const getExtensionCorsHeaders = (req: http.IncomingMessage): Record<string, string> => {
+    const rawOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+    if (!rawOrigin || /[\r\n\s]/.test(rawOrigin)) return {};
+    if (!rawOrigin.startsWith("chrome-extension://") && !rawOrigin.startsWith("extension://")) return {};
+    return {
+      "access-control-allow-origin": rawOrigin,
+      "access-control-allow-methods": "POST, OPTIONS",
+      "access-control-allow-headers": "Content-Type, X-Gateway-Admin-Token",
+      "access-control-max-age": "600",
+      vary: "Origin",
+    };
+  };
+
+  const resolveInternalTarget = (rawRoute?: unknown) => {
+    const route = typeof rawRoute === "string" && rawRoute.trim() ? rawRoute.trim() : "/agent/mcp";
+    if (route === "/agent/mcp") {
+      if (!mountAgent || !agentBridge) throw new Error("Agent bridge (/agent/mcp) is not mounted.");
+      return {
+        canonicalRoute: "/agent/mcp",
+        createServer: () => createAgentBridgeMcpServer(agentBridge),
+      };
+    }
+    if (route === "/browser/mcp" || route === "/mcp") {
+      if (!mountBrowser || !browserManager) throw new Error("Browser route (/browser/mcp) is not mounted.");
+      return {
+        canonicalRoute: "/browser/mcp",
+        createServer: () => createMcpServer(browserManager, { remoteHttp: true }),
+      };
+    }
+    const slug = route.startsWith("/") && route.endsWith("/mcp") ? route.slice(1, -4) : route.replace(/^\/+/, "");
+    const profile = toolProfiles.get(slug);
+    if (profile) {
+      return {
+        canonicalRoute: `/${slug}/mcp`,
+        createServer: () => createToolProfileMcpServer(slug, profile),
+      };
+    }
+    const upstream = upstreams.get(slug);
+    if (!upstream) {
+      throw new Error(`Unknown MCP route "${route}"`);
+    }
+    return {
+      canonicalRoute: `/${slug}/mcp`,
+      createServer: () => upstream.createProxyServer(),
+    };
+  };
+
+  const invokeInternalMcp = async <T>(
+    rawRoute: unknown,
+    fn: (client: Client, canonicalRoute: string) => Promise<T>
+  ): Promise<{ canonicalRoute: string; data: T }> => {
+    const target = resolveInternalTarget(rawRoute);
+    if (killSwitchActive || !isRouteActive(target.canonicalRoute)) {
+      throw new Error(`Route "${target.canonicalRoute}" is currently disabled.`);
+    }
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const server = target.createServer();
+    const client = new Client(
+      { name: "local-browser-mcp-extension-bridge", version: PACKAGE_VERSION },
+      { capabilities: {} }
+    );
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      const data = await fn(client, target.canonicalRoute);
+      return { canonicalRoute: target.canonicalRoute, data };
+    } finally {
+      await Promise.allSettled([
+        client.close(),
+        server.close(),
+        clientTransport.close(),
+        serverTransport.close(),
+      ]);
+    }
+  };
+
+  const createToolProfileMcpServer = (profileId: string, profile: GatewayToolProfileConfig) => {
+    const sources = (profile.sources && profile.sources.length > 0 ? profile.sources : ["/agent/mcp"]).map(
+      normalizeProfileSourceRoute
+    );
+    const listSourceTools = async (sourceRoute: string): Promise<Tool[]> => {
+      const { data } = await invokeInternalMcp(sourceRoute, (client) => client.listTools());
+      return (data as { tools?: Tool[] }).tools ?? [];
+    };
+    const profileServer = new Server(
+      { name: `local-browser-mcp-profile-${profileId}`, version: PACKAGE_VERSION },
+      {
+        capabilities: { tools: {} },
+        ...(profile.instructions ? { instructions: profile.instructions } : {}),
+      }
+    );
+    profileServer.setRequestHandler(ListToolsRequestSchema, async () => {
+      const tools: Tool[] = [];
+      const seen = new Set<string>();
+      for (const sourceRoute of sources) {
+        try {
+          for (const tool of await listSourceTools(sourceRoute)) {
+            if (!tool?.name || seen.has(tool.name) || !isToolAllowedByProfile(tool.name, profile)) continue;
+            seen.add(tool.name);
+            tools.push(tool);
+          }
+        } catch (err) {
+          console.error(
+            `[local-browser-mcp] Tool profile "/${profileId}/mcp" skipped source ${sourceRoute}: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+      return { tools };
+    });
+    profileServer.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
+      const toolName = request.params.name;
+      const args = request.params.arguments;
+      if (!isToolAllowedByProfile(toolName, profile)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Tool "${toolName}" is not exposed by profile "/${profileId}/mcp".` }],
+        };
+      }
+      for (const sourceRoute of sources) {
+        let hasTool = false;
+        try {
+          hasTool = (await listSourceTools(sourceRoute)).some((tool) => tool.name === toolName);
+        } catch {
+          hasTool = false;
+        }
+        if (!hasTool) continue;
+        const { data } = await invokeInternalMcp(sourceRoute, (client) =>
+          client.callTool({ name: toolName, arguments: args })
+        );
+        return data as CallToolResult;
+      }
+      return {
+        isError: true,
+        content: [
+          { type: "text", text: `Tool "${toolName}" was not found in any source route of profile "/${profileId}/mcp".` },
+        ],
+      };
+    });
+    return profileServer;
+  };
 
   const handleAdminRequest = async (req: http.IncomingMessage, res: http.ServerResponse, normalizedPath: string): Promise<void> => {
     // Hard fail-closed boundary: NEVER reachable over Tailscale Funnel / Cloudflare Tunnel / reverse proxies
     const hostOnly = extractHostWithoutPort(req.headers.host);
     const hasProxyHeader = FORWARDED_PROXY_HEADERS.some((h) => req.headers[h] !== undefined);
     if (!adminControlEnabled || !isLoopbackSocketAddress(req.socket?.remoteAddress) || !isLoopbackAddress(hostOnly) || hasProxyHeader) {
-      sendJson(res, 404, { error: "Not found" });
+      sendBaseJson(res, 404, { error: "Not found" });
+      return;
+    }
+    const extCors = getExtensionCorsHeaders(req);
+    const sendJson = (targetRes: http.ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}) => {
+      sendBaseJson(targetRes, status, payload, { ...extCors, ...headers });
+    };
+    if (req.method === "OPTIONS") {
+      if (Object.keys(extCors).length === 0) {
+        sendJson(res, 403, { error: "Forbidden preflight Origin" });
+        return;
+      }
+      res.writeHead(204, { "cache-control": "no-store", ...extCors });
+      res.end();
       return;
     }
     if (req.method !== "POST") {
@@ -1153,6 +1393,78 @@ export async function startMcpGateway(
       return;
     }
 
+    if (normalizedPath === "/_admin/agent/tools") {
+      try {
+        const { canonicalRoute, data } = await invokeInternalMcp(body.route, async (client) => {
+          return await client.listTools();
+        });
+        recordAdmin(`listed tools on ${canonicalRoute} (${data.tools.length})`);
+        sendJson(res, 200, { ok: true, route: canonicalRoute, tools: data.tools });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (normalizedPath === "/_admin/agent/call") {
+      const toolName = typeof body.name === "string" ? body.name.trim() : "";
+      if (!toolName) {
+        sendJson(res, 400, { ok: false, error: "Tool 'name' is required." });
+        return;
+      }
+      const toolArgs =
+        body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+          ? (body.arguments as Record<string, unknown>)
+          : {};
+      const callStartMs = Date.now();
+      try {
+        const { canonicalRoute, data } = await invokeInternalMcp(body.route, async (client) => {
+          return await client.callTool({ name: toolName, arguments: toolArgs });
+        });
+        const isError = Boolean(data.isError);
+        const rState = routeStates.get(canonicalRoute);
+        if (rState) {
+          rState.requestCount += 1;
+          rState.lastCallAt = Date.now();
+          rState.lastLatencyMs = Date.now() - callStartMs;
+          if (isError) rState.errorCount += 1;
+        }
+        audit.record({
+          route: canonicalRoute,
+          method: "EXTENSION",
+          rpcMethod: "tools/call",
+          toolName,
+          clientId: "browser-extension",
+          status: isError ? 400 : 200,
+          durationMs: Date.now() - callStartMs,
+          outcome: isError ? "error" : "ok",
+        });
+        sendJson(res, 200, {
+          ok: !isError,
+          route: canonicalRoute,
+          toolName,
+          isError,
+          content: data.content ?? [],
+          ...(data.structuredContent ? { structuredContent: data.structuredContent } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        audit.record({
+          route: typeof body.route === "string" && body.route.trim() ? body.route.trim() : "/agent/mcp",
+          method: "EXTENSION",
+          rpcMethod: "tools/call",
+          toolName,
+          clientId: "browser-extension",
+          status: 400,
+          durationMs: Date.now() - callStartMs,
+          outcome: "error",
+          detail: msg,
+        });
+        sendJson(res, 400, { ok: false, error: msg });
+      }
+      return;
+    }
+
     if (normalizedPath === "/_admin/shutdown") {
       recordAdmin("graceful shutdown requested");
       sendJson(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
@@ -1237,8 +1549,8 @@ export async function startMcpGateway(
         return;
       }
 
-      // Match /mcp (legacy alias to /browser/mcp), /browser/mcp, /agent/mcp, or /<slug>/mcp
-      let targetKind: "browser" | "agent" | "upstream" | null = null;
+      // Match /mcp (legacy alias to /browser/mcp), /browser/mcp, /agent/mcp, /<profile>/mcp, or /<slug>/mcp
+      let targetKind: "browser" | "agent" | "upstream" | "profile" | null = null;
       let canonicalRoute = normalizedPath;
       let upstreamProxy: StdioUpstreamProxy | undefined;
 
@@ -1251,10 +1563,15 @@ export async function startMcpGateway(
       } else if (normalizedPath.endsWith("/mcp")) {
         const parts = normalizedPath.split("/").filter(Boolean);
         if (parts.length === 2 && parts[1] === "mcp") {
-          upstreamProxy = upstreams.get(parts[0]);
-          if (upstreamProxy) {
-            targetKind = "upstream";
+          if (toolProfiles.has(parts[0])) {
+            targetKind = "profile";
             canonicalRoute = `/${parts[0]}/mcp`;
+          } else {
+            upstreamProxy = upstreams.get(parts[0]);
+            if (upstreamProxy) {
+              targetKind = "upstream";
+              canonicalRoute = `/${parts[0]}/mcp`;
+            }
           }
         }
       }
@@ -1370,6 +1687,21 @@ export async function startMcpGateway(
         await server.connect(transport);
         await transport.handleRequest(req, res, body);
         return;
+      }
+
+      if (targetKind === "profile") {
+        const profileId = canonicalRoute.slice(1, -4);
+        const profile = toolProfiles.get(profileId);
+        if (profile) {
+          const profileServer = createToolProfileMcpServer(profileId, profile);
+          res.on("close", () => {
+            transport.close().catch(() => {});
+            profileServer.close().catch(() => {});
+          });
+          await profileServer.connect(transport);
+          await transport.handleRequest(req, res, body);
+          return;
+        }
       }
 
       if (targetKind === "upstream" && upstreamProxy) {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,8 @@ import { getDefaultSecurityPolicy } from "./security.js";
 import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import { connectGeminiDevMode } from "./recipes/gemini-devmode.js";
+import { buildChatGptConnectorGuide } from "./recipes/chatgpt-connector.js";
+import { buildClaudeConnectorGuide } from "./recipes/claude-connector.js";
 import {
   getBundledSkillsRoot,
   installBundledSkills,
@@ -22,12 +25,19 @@ import {
   type SkillInstallTarget,
 } from "./skill-installer.js";
 import { createDefaultConfig, PACKAGE_VERSION, resolveHttpAuthConfig } from "./mcp-server.js";
-import { resolveAllowedRedirectPrefixes } from "./oauth.js";
+import {
+  getDefaultOAuthSecretPath,
+  loadPersistedAdminToken,
+  loadPersistedPasscode,
+  resolveAllowedRedirectPrefixes,
+} from "./oauth.js";
 import { runHttpServer, runStdioServer } from "./transports.js";
 import {
   getDefaultGatewayConfigPath,
   initSampleGatewayConfig,
   loadGatewayConfig,
+  normalizeProfileSourceRoute,
+  readGatewayPidRecord,
   startMcpGateway,
 } from "./gateway.js";
 import { renderClientConfig, type ClientTarget } from "./setup-snippets.js";
@@ -94,6 +104,13 @@ const VALUE_FLAGS = new Set([
   "name",
   "arg",
   "security-mode",
+  "id",
+  "label",
+  "sources",
+  "include",
+  "exclude",
+  "enabled",
+  "route",
 ]);
 
 function parseFlags(argv: string[]): {
@@ -218,6 +235,11 @@ OPTIONS (serve):
 
 OPTIONS (gateway):
   gateway init              Create sample ~/.local-browser-mcp/gateway.json
+  gateway token [--json]    Print live admin token, OAuth passcode and MCP URLs for the control plane
+  gateway profile list|add|remove [--id <id> --sources /agent/mcp --include local_* --exclude x --label ...]
+                            Manage tool profiles (curated /<id>/mcp routes exposing filtered tool subsets)
+  gateway connector chatgpt|claude [--route /agent/mcp] [--name "..."] [--open] [--json]
+                            One-click onboarding guide for ChatGPT / Claude remote MCP connectors
   --config <path>           Path to gateway.json (default: ~/.local-browser-mcp/gateway.json)
   --enable-agent            Opt-in: mount Local Workspace Executor & Async Agent Bridge at /agent/mcp
   --workspace <dir>         Confined workspace root directory for /agent/mcp (default: cwd)
@@ -1045,6 +1067,189 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (sub === "token") {
+      const fileCfg = loadGatewayConfig(configPath);
+      const pidRec = readGatewayPidRecord();
+      const secretPath = fileCfg.auth?.oauthSecretPath || getDefaultOAuthSecretPath();
+      const adminToken = pidRec?.adminToken ?? loadPersistedAdminToken(secretPath);
+      const passcode = loadPersistedPasscode(secretPath);
+      const port = pidRec?.port ?? fileCfg.port ?? 8765;
+      const host = pidRec?.host ?? fileCfg.host ?? "127.0.0.1";
+      const publicUrl = pidRec?.publicUrl ?? fileCfg.publicUrl ?? fileCfg.auth?.publicUrl ?? "";
+      const out = {
+        running: Boolean(pidRec),
+        pid: pidRec?.pid ?? null,
+        port,
+        host,
+        adminToken: adminToken ?? null,
+        passcode: passcode ?? null,
+        publicUrl: publicUrl || null,
+        agentMcpUrl: publicUrl ? `${publicUrl.replace(/\/+$/, "")}/agent/mcp` : `http://${host}:${port}/agent/mcp`,
+        browserMcpUrl: publicUrl ? `${publicUrl.replace(/\/+$/, "")}/browser/mcp` : `http://${host}:${port}/browser/mcp`,
+      };
+      if (flags.json) emitJsonOk(out);
+      else console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+
+    if (sub === "profile" || sub === "profiles") {
+      const action = (positional[2] || "list").toLowerCase();
+      try {
+        const raw = fs.existsSync(configPath)
+          ? (JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>)
+          : {};
+        const existing = Array.isArray(raw.toolProfiles)
+          ? ([...(raw.toolProfiles as Array<Record<string, unknown>>)] as Array<Record<string, unknown>>)
+          : [];
+        const splitList = (value: unknown): string[] | undefined => {
+          if (typeof value === "string") {
+            const parts = value.split(",").map((s) => s.trim()).filter(Boolean);
+            return parts.length > 0 ? parts : [];
+          }
+          if (Array.isArray(value)) {
+            const parts = value.map((s) => String(s).trim()).filter(Boolean);
+            return parts.length > 0 ? parts : undefined;
+          }
+          return undefined;
+        };
+
+        if (action === "list") {
+          const pidRec = readGatewayPidRecord();
+          const rawPublic = typeof raw.publicUrl === "string" ? raw.publicUrl : "";
+          const publicUrl = (pidRec?.publicUrl || rawPublic).replace(/\/+$/, "");
+          const port = pidRec?.port ?? (Number(raw.port) || 8768);
+          const host = pidRec?.host || String(raw.host || "127.0.0.1");
+          const base = publicUrl || `http://${host}:${port}`;
+          const profiles = existing.map((p) => {
+            const id = String(p.id || "").toLowerCase();
+            return {
+              id,
+              label: String(p.label || id),
+              enabled: p.enabled !== false,
+              sources: Array.isArray(p.sources) ? p.sources : ["/agent/mcp"],
+              includeTools: Array.isArray(p.includeTools) ? p.includeTools : [],
+              excludeTools: Array.isArray(p.excludeTools) ? p.excludeTools : [],
+              url: `${base}/${id}/mcp`,
+            };
+          });
+          const out = { configPath, profiles };
+          if (flags.json) emitJsonOk(out);
+          else if (profiles.length === 0) console.log("No tool profiles configured.");
+          else console.log(JSON.stringify(profiles, null, 2));
+          return;
+        }
+
+        if (action === "add" || action === "set") {
+          const id = String(typeof flags.id === "string" ? flags.id : positional[3] || "").trim().toLowerCase();
+          if (!id) {
+            throw new Error(
+              "Profile id required. Usage: local-browser-mcp gateway profile add <id> [--sources /agent/mcp] [--include local_*,agent_*] [--exclude tool_x] [--label \"Coding Minimal\"]"
+            );
+          }
+          const existingProfile = existing.find((p) => String(p.id || "").toLowerCase() === id);
+          const rawSources = splitList(flags.sources) ?? (Array.isArray(existingProfile?.sources) ? existingProfile!.sources as string[] : ["/agent/mcp"]);
+          const profile: Record<string, unknown> = {
+            ...(existingProfile ?? {}),
+            id,
+            label: typeof flags.label === "string" ? flags.label : String(existingProfile?.label || `Tool Profile (${id})`),
+            enabled: typeof flags.enabled === "boolean" ? flags.enabled : flags.enabled === undefined ? existingProfile?.enabled !== false : flags.enabled !== "false",
+            sources: rawSources.map((s) => normalizeProfileSourceRoute(String(s))),
+            ...(splitList(flags.include) ? { includeTools: splitList(flags.include) } : {}),
+            ...(splitList(flags.exclude) ? { excludeTools: splitList(flags.exclude) } : {}),
+          };
+          if (!splitList(flags.include) && existingProfile?.includeTools) profile.includeTools = existingProfile.includeTools;
+          if (!splitList(flags.exclude) && existingProfile?.excludeTools) profile.excludeTools = existingProfile.excludeTools;
+          const idx = existing.findIndex((p) => String(p.id || "").toLowerCase() === id);
+          if (idx >= 0) existing[idx] = profile;
+          else existing.push(profile);
+          raw.toolProfiles = existing;
+          fs.mkdirSync(path.dirname(configPath), { recursive: true });
+          fs.writeFileSync(configPath, JSON.stringify(raw, null, 2) + "\n", "utf8");
+          const out = {
+            ok: true,
+            configPath,
+            profile,
+            note: "Restart the gateway process to apply the new /<id>/mcp profile route.",
+          };
+          if (flags.json) emitJsonOk(out);
+          else console.log(JSON.stringify(out, null, 2));
+          return;
+        }
+
+        if (action === "remove" || action === "rm") {
+          const id = String(typeof flags.id === "string" ? flags.id : positional[3] || "").trim().toLowerCase();
+          if (!id) throw new Error("Profile id required. Usage: local-browser-mcp gateway profile remove <id>");
+          const next = existing.filter((p) => String(p.id || "").toLowerCase() !== id);
+          if (next.length === existing.length) throw new Error(`Tool profile "${id}" not found.`);
+          raw.toolProfiles = next;
+          fs.writeFileSync(configPath, JSON.stringify(raw, null, 2) + "\n", "utf8");
+          const out = { ok: true, removed: id, configPath, note: "Restart the gateway process to apply." };
+          if (flags.json) emitJsonOk(out);
+          else console.log(JSON.stringify(out, null, 2));
+          return;
+        }
+
+        throw new Error(`Unknown profile action "${action}". Use list | add | remove.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) emitJsonErr("profile_failed", msg);
+        else console.error(msg);
+        process.exitCode = 1;
+        return;
+      }
+    }
+
+    if (sub === "connector") {
+      try {
+        const fileCfg = loadGatewayConfig(configPath);
+        const pidRec = readGatewayPidRecord();
+        const publicUrl = pidRec?.publicUrl || fileCfg.publicUrl || fileCfg.auth?.publicUrl || "";
+        const port = pidRec?.port ?? fileCfg.port ?? 8768;
+        const host = pidRec?.host ?? fileCfg.host ?? "127.0.0.1";
+        const secretPath = fileCfg.auth?.oauthSecretPath || getDefaultOAuthSecretPath();
+        const passcode = loadPersistedPasscode(secretPath) || fileCfg.auth?.oauthPasscode || "";
+        const clientRaw = (positional[2] || "chatgpt").toLowerCase();
+        const authRaw = fileCfg.auth?.mode === "bearer" || fileCfg.auth?.mode === "none" ? fileCfg.auth.mode : "oauth";
+        const common = {
+          publicUrl,
+          localOrigin: `http://${host}:${port}`,
+          route: typeof flags.route === "string" ? flags.route : "/agent/mcp",
+          authMode: authRaw as "oauth" | "bearer" | "none",
+          bearerToken: fileCfg.auth?.bearerToken,
+          serverName: typeof flags.name === "string" ? flags.name : undefined,
+          passcode,
+        };
+        const guide =
+          clientRaw === "chatgpt" || clientRaw === "openai"
+            ? buildChatGptConnectorGuide(common)
+            : clientRaw === "claude" || clientRaw === "anthropic"
+              ? buildClaudeConnectorGuide(common)
+              : null;
+        if (!guide) throw new Error(`Unknown connector client "${clientRaw}". Use chatgpt | claude.`);
+        if (flags.open) {
+          try {
+            if (process.platform === "win32") {
+              spawn("cmd", ["/c", "start", "", guide.openUrl], { detached: true, stdio: "ignore" }).unref();
+            } else if (process.platform === "darwin") {
+              spawn("open", [guide.openUrl], { detached: true, stdio: "ignore" }).unref();
+            } else {
+              spawn("xdg-open", [guide.openUrl], { detached: true, stdio: "ignore" }).unref();
+            }
+          } catch {
+            // best effort browser open
+          }
+        }
+        if (flags.json) emitJsonOk(guide);
+        else console.log(guide.markdown);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) emitJsonErr("connector_failed", msg);
+        else console.error(msg);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     if (sub === "init") {
       const created = initSampleGatewayConfig(configPath);
       console.log(
@@ -1138,6 +1343,7 @@ async function main(): Promise<void> {
         configPath,
         auth,
         upstreams: fileCfg.upstreams ?? [],
+        toolProfiles: fileCfg.toolProfiles,
       },
       {
         cdpUrl: typeof flags["cdp-url"] === "string" ? flags["cdp-url"] : undefined,

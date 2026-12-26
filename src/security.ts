@@ -120,10 +120,45 @@ export const DEFAULT_DENY_PATTERNS: Array<{ pattern: string; category: string }>
 
 const METADATA_HOSTS = new Set([
   "169.254.169.254",
+  "169.254.170.2",
+  "fd00:ec2::254",
   "metadata.google.internal",
   "metadata.goog",
   "100.100.100.200",
 ]);
+
+/**
+ * Normalizes a URL hostname before security policy evaluation:
+ * 1. Lowercases and strips surrounding whitespace.
+ * 2. Strips brackets from IPv6 literals (`[::1]` -> `::1`).
+ * 3. Strips trailing FQDN root dots (`mail.google.com.` -> `mail.google.com`).
+ * 4. Unwraps IPv4-mapped IPv6 literals (`::ffff:a9fe:a9fe` or
+ *    `::ffff:169.254.169.254`) into canonical dotted-decimal IPv4.
+ */
+export function normalizeHostname(rawHostname: string): string {
+  let host = rawHostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  host = host.replace(/\.+$/, "");
+
+  const mappedDotted = host.match(/^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mappedDotted) {
+    const octets = mappedDotted[1].split(".").map((n) => Number(n));
+    if (octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return octets.join(".");
+    }
+  }
+
+  const mappedHex = host.match(/^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+
+  return host;
+}
 
 const TOOL_TIERS: Record<string, ToolPrivilegeTier> = {
   browser_status: "read",
@@ -203,7 +238,7 @@ export function matchDomainOrUrlPattern(urlObj: URL, rawPattern: string): boolea
   const pattern = rawPattern.trim().toLowerCase();
   if (!pattern) return false;
 
-  const host = urlObj.hostname.toLowerCase();
+  const host = normalizeHostname(urlObj.hostname);
   const pathAndQuery = (urlObj.pathname + urlObj.search).toLowerCase();
 
   // Wildcard path across any host, e.g. */oauth/authorize*
@@ -223,8 +258,8 @@ export function matchDomainOrUrlPattern(urlObj: URL, rawPattern: string): boolea
 }
 
 export function matchHostnamePattern(hostname: string, rawPattern: string): boolean {
-  const host = hostname.toLowerCase();
-  const pattern = rawPattern.trim().toLowerCase();
+  const host = normalizeHostname(hostname);
+  const pattern = rawPattern.trim().toLowerCase().replace(/\.+$/, "");
   if (!pattern) return false;
 
   if (pattern.startsWith("*.")) {
@@ -278,7 +313,7 @@ export function evaluateUrlPolicy(
     };
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const host = normalizeHostname(parsed.hostname);
   if (METADATA_HOSTS.has(host)) {
     return {
       allowed: false,
