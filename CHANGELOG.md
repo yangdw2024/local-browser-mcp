@@ -2,6 +2,13 @@
 
 All notable changes to **local-browser-mcp** are documented in this file.
 
+## [v1.2.0]
+
+- **Per-call browser override (`local_browser_action`)**: Added optional `channel` (`auto` | `chrome` | `edge` | `brave` | `chromium`), `cdp_url`, `profile_mode` (`research` | `managed` | `attach`), and `profile` parameters in `src/agent-bridge.ts` with isolated scoped `LocalBrowserManager` caching so single calls target Edge/Chrome/Brave without mutating `config.json`.
+- **Actionable CDP diagnostics (`src/cdp-client.ts`)**: `status` now returns `channel`, `profileMode`, `cdpUrl`, `endpoint`, and `override`; connection failure guidance reports the attempted channel/profileMode/endpoint and lists any detected local `DevToolsActivePort` entries.
+- **Official Doubao CLI runner (`doubao`)**: Added `doubao` to `LocalAgentKind`, `detectLocalCliTools()`, `agent_dispatch_task`, and `buildAgentCommandSpec()` using stdin piping (`-p -`), optional `-C` / `--model` / `--effort`, and controlled `--permission-mode ask_risky` (no dangerous bypass flags).
+- **Repository governance & redlines compliance**: Synchronized version across `package.json`, `package-lock.json`, `CITATION.cff`, `browser-extension/manifest.json`, `antigravity-plugin/agy-local-browser/plugin.json`, `hub_service.mjs`, and `src/mcp-server.ts`; removed hardcoded local machine paths from `browser-extension/README.md`.
+
 ## [v1.1.1]
 
 - **Security fix (`src/security.ts`)**: Added shared `normalizeHostname()` normalization across `evaluateUrlPolicy()`, `matchDomainOrUrlPattern()`, and `matchHostnamePattern()` to strip FQDN trailing root dots (`.`), remove IPv6 literal brackets (`[...]`), and unwrap IPv4-mapped IPv6 literals (`::ffff:a9fe:a9fe` / `::ffff:169.254.169.254`) into canonical IPv4 before checking `METADATA_HOSTS` and allow/deny domain rules. Added AWS IPv6 (`fd00:ec2::254`) and ECS (`169.254.170.2`) metadata hosts plus regression tests.

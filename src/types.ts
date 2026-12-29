@@ -282,6 +282,7 @@ export interface GatewayConfig {
 
 export interface ServerConfig {
   cdpUrl: string;
+  cdpUrlExplicit?: boolean;
   port: number;
   host: string;
   downloadDir: string;
@@ -289,9 +290,11 @@ export interface ServerConfig {
   profileMode?: BrowserProfileMode;
   browserChannel?: BrowserChannel;
   browserChannelExplicit?: boolean;
+  preferredChannelOverride?: BrowserPreferenceChannel;
   browserPath?: string;
   userDataDir?: string;
   profileDirectory?: string;
+  profileDirectoryExplicit?: boolean;
   connectTimeoutMs: number;
   preferencesPath?: string;
   security?: Partial<SecurityPolicyConfig>;

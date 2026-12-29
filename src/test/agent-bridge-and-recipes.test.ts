@@ -12,6 +12,7 @@ import {
   installAutostart,
   isSensitiveFilename,
   LocalAgentBridgeManager,
+  LocalBrowserManager,
   resolveConfinedPath,
   startMcpGateway,
   uninstallAutostart,
@@ -203,6 +204,32 @@ test("buildAgentCommandSpec pipes codex/claude/dsh prompts via stdin, configures
   assert.equal(agySpec.bin, "agy");
   assert.deepEqual(agySpec.args, ["--mode", "auto", "--print", prompt]);
   assert.equal(agySpec.stdinPrompt, undefined);
+
+  const doubaoSpec = buildAgentCommandSpec("doubao", prompt);
+  assert.equal(doubaoSpec.bin, "doubao");
+  assert.deepEqual(doubaoSpec.args, ["--permission-mode", "ask_risky", "-p", "-"]);
+  assert.equal(doubaoSpec.stdinPrompt, prompt);
+  assert.ok(!doubaoSpec.args.includes("--dangerously-bypass-approvals-and-sandbox"));
+
+  const doubaoFullSpec = buildAgentCommandSpec("doubao", prompt, {
+    cwd: "proj_dir",
+    model: "doubao-pro",
+    effort: "high",
+  });
+  assert.deepEqual(doubaoFullSpec.args, [
+    "-C",
+    "proj_dir",
+    "--model",
+    "doubao-pro",
+    "--effort",
+    "high",
+    "--permission-mode",
+    "ask_risky",
+    "-p",
+    "-",
+  ]);
+  assert.equal(doubaoFullSpec.stdinPrompt, prompt);
+  assert.ok(!doubaoFullSpec.args.includes("--dangerously-bypass-approvals-and-sandbox"));
 
   assert.equal(escapeWindowsCmdArg("--skip-git-repo-check"), "--skip-git-repo-check");
   assert.equal(escapeWindowsCmdArg("-"), "-");
@@ -429,6 +456,113 @@ test("v0.15.0: trusted toolAnnotationMode, local_batch_exec, local_context_snaps
       const checked = checkAdapter(name);
       assert.equal(checked.valid, true, `Adapter ${name} invalid: ${checked.errors.join("; ")}`);
     }
+  } finally {
+    await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("local_browser_action supports isolated per-call channel/cdp_url/profile overrides", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-browser-override-"));
+  const prefsPath = path.join(tmpDir, "config.json");
+  fs.writeFileSync(
+    prefsPath,
+    JSON.stringify({ preferredChannel: "chrome", profileMode: "attach", cdpUrl: "http://127.0.0.1:19991" }, null, 2),
+    "utf8"
+  );
+
+  const defaultBm = new LocalBrowserManager({
+    cdpUrl: "http://127.0.0.1:19991",
+    port: 0,
+    host: "127.0.0.1",
+    downloadDir: tmpDir,
+    autoLaunch: false,
+    connectTimeoutMs: 500,
+    preferencesPath: prefsPath,
+  });
+  const overrideBm = new LocalBrowserManager({
+    ...defaultBm.config,
+    preferredChannelOverride: "edge",
+    cdpUrl: "http://127.0.0.1:19999",
+    cdpUrlExplicit: true,
+    profileMode: "attach",
+    profileDirectory: "Profile 2",
+    profileDirectoryExplicit: true,
+  });
+  assert.equal(defaultBm.getEffectivePreferences().preferredChannel, "chrome");
+  assert.equal(defaultBm.getEffectivePreferences().cdpUrl, "http://127.0.0.1:19991");
+  assert.equal(overrideBm.getEffectivePreferences().preferredChannel, "edge");
+  assert.equal(overrideBm.getEffectivePreferences().cdpUrl, "http://127.0.0.1:19999");
+  assert.equal(overrideBm.getEffectivePreferences().preferredProfile, "Profile 2");
+  // config.json stays untouched
+  assert.equal(
+    (JSON.parse(fs.readFileSync(prefsPath, "utf8")) as { preferredChannel: string }).preferredChannel,
+    "chrome"
+  );
+
+  const gw = await startMcpGateway({
+    port: 0,
+    host: "127.0.0.1",
+    mountBrowser: true,
+    mountAgent: true,
+    agentWorkspace: tmpDir,
+    tasksStorePath: "memory",
+    pidFilePath: "none",
+    auditLogPath: "memory",
+    auth: { mode: "bearer", bearerToken: "agent-gw-token" },
+    upstreams: [],
+  });
+
+  try {
+    const postAgent = (body: Record<string, unknown>) =>
+      fetch(`${gw.url}/agent/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          authorization: "Bearer agent-gw-token",
+        },
+        body: JSON.stringify(body),
+      });
+
+    const listRes = await postAgent({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    const listJson = extractSseJson(await listRes.text()) as {
+      result: {
+        tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+      };
+    };
+    const browserTool = listJson.result.tools.find((t) => t.name === "local_browser_action");
+    assert.ok(browserTool);
+    const props = browserTool.inputSchema?.properties ?? {};
+    assert.ok("channel" in props);
+    assert.ok("cdp_url" in props);
+    assert.ok("profile_mode" in props);
+    assert.ok("profile" in props);
+
+    // Per-call override reports exact attempted channel/mode/endpoint in failure guidance
+    const edgeRes = await postAgent({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "local_browser_action",
+        arguments: {
+          action: "status",
+          channel: "edge",
+          cdp_url: "http://127.0.0.1:19999",
+          profile_mode: "attach",
+          profile: "Profile 2",
+        },
+      },
+    });
+    const edgeJson = extractSseJson(await edgeRes.text()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    assert.equal(edgeJson.result.isError, true);
+    assert.match(
+      edgeJson.result.content[0].text,
+      /Attempted: channel=edge, profileMode=attach, endpoint=http:\/\/127\.0\.0\.1:19999/
+    );
   } finally {
     await gw.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

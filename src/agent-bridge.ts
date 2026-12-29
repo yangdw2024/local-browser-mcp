@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { LocalBrowserManager } from "./cdp-client.js";
+import { assertSafeProfileDirectory } from "./browser-launcher.js";
+import { LocalBrowserManager } from "./cdp-client.js";
 import { PACKAGE_VERSION } from "./mcp-server.js";
 import { TaskNotifier } from "./notifier.js";
 import { TaskStore, type PersistedTaskRecord, type TaskStatus } from "./task-governor.js";
@@ -17,7 +18,7 @@ const POLICY_RANK: Record<WorkspacePolicy, number> = {
   "full-cli": 2,
 };
 
-export type LocalAgentKind = "codex" | "claude" | "dsh" | "agy" | "gemini" | "opencode" | "shell";
+export type LocalAgentKind = "codex" | "claude" | "dsh" | "agy" | "gemini" | "opencode" | "doubao" | "shell";
 
 export interface DetectedCliTool {
   name: string;
@@ -140,7 +141,7 @@ const DEFAULT_IGNORE_EXTS = new Set([
 ]);
 
 const AGENT_BRIDGE_INSTRUCTIONS = [
-  "local-agent-bridge exposes a sandboxed multi-workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, shell) on the user's machine.",
+  "local-agent-bridge exposes a sandboxed multi-workspace executor and asynchronous local CLI Agent dispatcher (codex, claude, dsh, agy, gemini, opencode, doubao, shell) on the user's machine.",
   "Control-plane guidelines:",
   "1. Prefer zero-popup read-only tools (local_context_snapshot, local_list_files, local_search_text, local_git_inspect, local_read_file) for exploration, git review, and syncing state to Google Drive / Gems.",
   "2. Prefer local_batch_exec to group multiple read/edit/command steps into ONE MCP call instead of triggering repetitive per-command confirmation dialogs.",
@@ -314,6 +315,7 @@ export function detectLocalCliTools(): DetectedCliTool[] {
     "agy",
     "gemini",
     "opencode",
+    "doubao",
     "cli-hub",
     "douyin-open-cli",
     "omni-desktop",
@@ -411,7 +413,11 @@ function resolveWindowsBinary(bin: string): { path: string; isCmdShim: boolean }
   }
 }
 
-export function buildAgentCommandSpec(agent: LocalAgentKind, prompt: string): AgentCommandSpec {
+export function buildAgentCommandSpec(
+  agent: LocalAgentKind,
+  prompt: string,
+  options?: { cwd?: string; model?: string; effort?: string }
+): AgentCommandSpec {
   if (agent === "codex") {
     return {
       bin: "codex",
@@ -444,6 +450,18 @@ export function buildAgentCommandSpec(agent: LocalAgentKind, prompt: string): Ag
   }
   if (agent === "opencode") {
     return { bin: "opencode", args: ["run", prompt] };
+  }
+  if (agent === "doubao") {
+    const args: string[] = [];
+    if (options?.cwd) args.push("-C", options.cwd);
+    if (options?.model) args.push("--model", options.model);
+    if (options?.effort) args.push("--effort", options.effort);
+    args.push("--permission-mode", "ask_risky", "-p", "-");
+    return {
+      bin: "doubao",
+      args,
+      stdinPrompt: prompt,
+    };
   }
   return {
     bin: prompt,
@@ -1260,7 +1278,7 @@ export class LocalAgentBridgeManager {
 
   private startQueuedTask(record: InternalTaskRecord): void {
     record.status = "running";
-    const spec = buildAgentCommandSpec(record.agent, record.prompt);
+    const spec = buildAgentCommandSpec(record.agent, record.prompt, { cwd: record.cwdAbs });
     let child: ChildProcess;
     if (spec.useShell) {
       child = spawn(record.prompt, {
@@ -2047,12 +2065,12 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     {
       title: "Dispatch Async Local Agent Task",
       description:
-        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, dsh, agy, gemini, opencode, or shell) in the background (auto-queues when concurrency limit is reached).",
+        "[Write] Start a heavy multi-step coding or automation task asynchronously using a local CLI agent (codex, claude, dsh, agy, gemini, opencode, doubao, or shell) in the background (auto-queues when concurrency limit is reached).",
       inputSchema: {
         workspace: z.string().optional().describe("Optional workspace id (defaults to active workspace)."),
         agent: z
-          .enum(["codex", "claude", "dsh", "agy", "gemini", "opencode", "shell"])
-          .describe("Local runner to dispatch: codex, claude, dsh, agy, gemini, opencode, or shell."),
+          .enum(["codex", "claude", "dsh", "agy", "gemini", "opencode", "doubao", "shell"])
+          .describe("Local runner to dispatch: codex, claude, dsh, agy, gemini, opencode, doubao, or shell."),
         prompt: z.string().describe("Task prompt (for agent CLIs) or shell command (for shell)."),
         subpath: z.string().optional().describe("Optional relative working subdirectory inside workspace."),
         timeout_ms: z.number().int().min(5000).max(1800000).optional().describe("Max wall-clock timeout in ms (default: 600000)."),
@@ -2158,12 +2176,14 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     }
   );
 
+  const scopedBrowserManagers = new Map<string, LocalBrowserManager>();
+
   server.registerTool(
     "local_browser_action",
     {
       title: "Unified Local Browser (CDP)",
       description:
-        "Control the user's local Chrome/Edge/Brave browser via CDP directly from /agent/mcp (status, tabs, navigate, snapshot, extract_text, click, type, press, scroll, screenshot, evaluate, close_tab).",
+        "Control the user's local Chrome/Edge/Brave browser via CDP directly from /agent/mcp (status, tabs, navigate, snapshot, extract_text, click, type, press, scroll, screenshot, evaluate, close_tab). Supports per-call channel/cdp_url/profile_mode/profile overrides without modifying config.json.",
       inputSchema: {
         action: z
           .enum([
@@ -2181,6 +2201,22 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
             "close_tab",
           ])
           .describe("Browser action to run."),
+        channel: z
+          .enum(["auto", "chrome", "edge", "brave", "chromium"])
+          .optional()
+          .describe("Optional browser channel override for this call only (does not modify config.json)."),
+        cdp_url: z
+          .string()
+          .optional()
+          .describe("Optional direct CDP HTTP/WebSocket URL override for this call only (e.g. http://127.0.0.1:9222 or ws://...)."),
+        profile_mode: z
+          .enum(["research", "managed", "attach"])
+          .optional()
+          .describe("Optional browser profile mode override for this call only."),
+        profile: z
+          .string()
+          .optional()
+          .describe("Optional browser profile directory override for this call only (e.g. 'Default', 'Profile 1')."),
         url: z.string().optional().describe("URL for action='navigate'."),
         tab_id: z.string().optional().describe("Target tab ID (optional, defaults to active tab)."),
         selector: z.string().optional().describe("CSS selector for click/type/extract_text/snapshot."),
@@ -2197,16 +2233,56 @@ export function createAgentBridgeMcpServer(bridge: LocalAgentBridgeManager): Mcp
     },
     async (args) => {
       try {
-        const bm = bridge.browserManager;
-        if (!bm) {
+        const baseBm = bridge.browserManager;
+        if (!baseBm) {
           throw new Error(
             "LocalBrowserManager is not mounted on this gateway instance. Start gateway with mountBrowser=true (default)."
           );
         }
+        const trimmedCdpUrl = args.cdp_url?.trim();
+        const trimmedProfile = args.profile?.trim();
+        const safeProfile = trimmedProfile ? assertSafeProfileDirectory(trimmedProfile) : undefined;
+        const hasOverride =
+          args.channel !== undefined ||
+          Boolean(trimmedCdpUrl) ||
+          args.profile_mode !== undefined ||
+          Boolean(safeProfile);
+
+        let bm = baseBm;
+        if (hasOverride) {
+          const overrideKey = JSON.stringify({
+            channel: args.channel ?? null,
+            cdp_url: trimmedCdpUrl ?? null,
+            profile_mode: args.profile_mode ?? null,
+            profile: safeProfile ?? null,
+          });
+          let scoped = scopedBrowserManagers.get(overrideKey);
+          if (!scoped) {
+            scoped = new LocalBrowserManager({
+              ...baseBm.config,
+              ...(args.channel !== undefined ? { preferredChannelOverride: args.channel } : {}),
+              ...(trimmedCdpUrl ? { cdpUrl: trimmedCdpUrl, cdpUrlExplicit: true } : {}),
+              ...(args.profile_mode !== undefined ? { profileMode: args.profile_mode } : {}),
+              ...(safeProfile ? { profileDirectory: safeProfile, profileDirectoryExplicit: true } : {}),
+            });
+            scopedBrowserManagers.set(overrideKey, scoped);
+          }
+          bm = scoped;
+        }
+
         switch (args.action) {
           case "status": {
             const info = await bm.ensureConnected();
-            return okJson({ connected: true, browser: info.Browser, cdpUrl: bm.config.cdpUrl });
+            const prefs = bm.getEffectivePreferences();
+            return okJson({
+              connected: true,
+              browser: info.Browser,
+              channel: prefs.preferredChannel,
+              profileMode: prefs.profileMode,
+              cdpUrl: bm.config.cdpUrlExplicit ? bm.config.cdpUrl : prefs.cdpUrl || bm.config.cdpUrl,
+              endpoint: info.webSocketDebuggerUrl,
+              override: hasOverride,
+            });
           }
           case "tabs": {
             const tabs = await bm.listTabs();

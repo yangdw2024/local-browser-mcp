@@ -7,7 +7,9 @@ import {
   browserMatchesChannel,
   buildRecoveryGuidance,
   discoverBrowserEcosystem,
+  discoverBrowsers,
   launchLocalBrowser,
+  readDevToolsActivePort,
   resolveBrowserEndpoints,
   type BrowserEcosystemReport,
 } from "./browser-launcher.js";
@@ -526,25 +528,33 @@ export class LocalBrowserManager {
 
   private get cdpBase(): string {
     const prefs = this.getEffectivePreferences();
-    return (prefs.cdpUrl || this.config.cdpUrl).replace(/\/+$/, "");
+    const raw = this.config.cdpUrlExplicit ? this.config.cdpUrl : prefs.cdpUrl || this.config.cdpUrl;
+    return raw.replace(/\/+$/, "");
   }
 
   getEffectivePreferences(): UserPreferences {
     const stored = loadPreferences(this.config.preferencesPath);
     const channel: BrowserPreferenceChannel =
-      this.config.browserChannelExplicit && this.config.browserChannel
-        ? this.config.browserChannel
-        : stored.preferredChannel !== "auto"
-          ? stored.preferredChannel
-          : this.config.browserChannel ?? "auto";
+      this.config.preferredChannelOverride !== undefined
+        ? this.config.preferredChannelOverride
+        : this.config.browserChannelExplicit && this.config.browserChannel
+          ? this.config.browserChannel
+          : stored.preferredChannel !== "auto"
+            ? stored.preferredChannel
+            : this.config.browserChannel ?? "auto";
     const profileMode: BrowserProfileMode =
       this.config.profileMode ?? stored.profileMode ?? "research";
+    const preferredProfile =
+      this.config.profileDirectoryExplicit && this.config.profileDirectory
+        ? this.config.profileDirectory
+        : stored.preferredProfile ?? this.config.profileDirectory;
 
     return {
       ...stored,
       preferredChannel: channel,
       profileMode,
-      preferredProfile: stored.preferredProfile ?? this.config.profileDirectory,
+      preferredProfile,
+      cdpUrl: this.config.cdpUrlExplicit ? this.config.cdpUrl : stored.cdpUrl,
       downloadDir: stored.downloadDir ?? this.config.downloadDir,
       autoLaunch: stored.autoLaunch ?? this.config.autoLaunch,
       security: this.getEffectiveSecurityPolicy(stored.security),
@@ -772,9 +782,22 @@ export class LocalBrowserManager {
       }
 
       const baseGuidance = buildRecoveryGuidance(this.cdpBase, desiredChannel);
-      throw new Error(
-        lastConnectErr ? `${baseGuidance}\nLast connection error: ${lastConnectErr}` : baseGuidance
-      );
+      const detectedPorts: string[] = [];
+      for (const b of discoverBrowsers()) {
+        const info = readDevToolsActivePort(b.defaultUserDataDir);
+        if (info) {
+          detectedPorts.push(`${b.channel} (port ${info.port})`);
+        }
+      }
+      const attemptLine = `Attempted: channel=${desiredChannel}, profileMode=${prefs.profileMode ?? "research"}, endpoint=${this.cdpBase}`;
+      const portsLine =
+        detectedPorts.length > 0
+          ? `Detected DevToolsActivePort: ${detectedPorts.join(", ")}. You can pass channel='<name>' or cdp_url='...' for a single call without modifying config.json.`
+          : "";
+      const parts = [attemptLine, baseGuidance];
+      if (portsLine) parts.push(portsLine);
+      if (lastConnectErr) parts.push(`Last connection error: ${lastConnectErr}`);
+      throw new Error(parts.join("\n"));
     })().finally(() => {
       if (this.connectionEpoch === epoch) {
         this.connectingPromise = null;

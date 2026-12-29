@@ -28,13 +28,13 @@ node dist/cli.js gateway token
 ### 2. 在 Chrome 中加载
 1. 打开 `chrome://extensions`
 2. 开启右上角 **开发者模式 (Developer mode)**
-3. 点击 **加载已解压的扩展程序 (Load unpacked)**，选择本目录：`E:\YDW\DSH_Project\007\browser-extension`
+3. 点击 **加载已解压的扩展程序 (Load unpacked)**，选择本仓库下的 `browser-extension` 目录（例如 `./browser-extension`）
 4. 点击浏览器右上角扩展图标，打开侧边栏并填入 `adminToken` 点 **连接并保存**。
 
 ### 3. 在 Microsoft Edge 中加载
 1. 打开 `edge://extensions`
 2. 开启左侧/左下角 **开发人员模式 (Developer mode)**
-3. 点击 **加载解压缩的扩展 (Load unpacked)**，选择同一个目录：`E:\YDW\DSH_Project\007\browser-extension`
+3. 点击 **加载解压缩的扩展 (Load unpacked)**，选择同一个 `browser-extension` 目录（例如 `./browser-extension`）
 4. 点击 Edge 右上角扩展图标即可展开侧边栏（也可右键扩展图标固定到工具栏）。
 
 > 说明：Chrome 137+ 已不再响应 `--load-extension` 命令行开关，加载未打包扩展请统一通过上面的 `chrome://extensions` / `edge://extensions` 界面操作（或调试时使用 CDP `Extensions.loadUnpacked`）。
