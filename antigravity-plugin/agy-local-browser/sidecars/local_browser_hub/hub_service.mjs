@@ -12,7 +12,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '../..');
 const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
-export const SIDECAR_VERSION = '1.2.1';
+export const SIDECAR_VERSION = '1.2.2';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
 export const SUPPORTED_PROFILE_MODES = ['research', 'managed', 'attach'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];

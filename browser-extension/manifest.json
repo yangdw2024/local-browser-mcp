@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Local Browser & Agent Bridge",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Universal Chrome & Edge Side Panel for local-browser-mcp: Control plane, workspace switcher, and ReAct tool bridge for Gemini, ChatGPT, Claude, DeepSeek, Doubao, Kimi & any Web AI.",
   "minimum_chrome_version": "114",
   "icons": {

@@ -1,6 +1,6 @@
 {
   "name": "local-browser-mcp",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Unified Local Agent & Browser Control Plane (local-agent-mcp / local-browser-mcp): OAuth 2.1 Reverse-Control Gateway connecting Gemini, ChatGPT & Claude to your local files, Codex/DSH/AGY CLIs, real Chrome/Edge/Brave via CDP, and Omni-Desktop GUI.",
   "keywords": [
     "mcp",

@@ -81,4 +81,4 @@ node dist/cli.js gateway connector claude --route /agent/mcp
 
 Profile 改动需重启网关进程后生效；侧边栏「路由与审计」标签页可直接开关各条 `/mcp` 路由并启用急停。
 
-当前版本：**v1.2.1**（2026-12-31）
+当前版本：**v1.2.2**（2026-12-31）

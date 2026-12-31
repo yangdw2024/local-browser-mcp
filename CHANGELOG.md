@@ -2,6 +2,11 @@
 
 All notable changes to **local-browser-mcp** are documented in this file.
 
+## [1.2.2] - 2026-12-31
+
+- **Cross-platform CI fix (`src/agent-bridge.ts`)**: Match `Microsoft\WindowsApps` / `Microsoft/WindowsApps` stub paths across Windows, Linux, and macOS (`3827f4d`), keeping all unit tests green on `ubuntu-latest`.
+- **Includes all `v1.2.1` changes (`d4cb9ca`, `3789abd`, `5bd4c3b`)**: ChatGPT Web OAuth 2.1 CIMD + CORS `GET`/`HEAD`/`OPTIONS` + `401` `scope`, default HTTPS port `443`, 30s CDP timeout, Windows `.cmd` shim priority, sidecar platform compatibility self-check + AI cards + sanitized OAuth timeline, and compliant ChatGPT icon.
+
 ## [1.2.1] - 2026-12-31
 
 - **ChatGPT Web OAuth/CIMD and gateway compatibility**: Added CIMD, CORS `GET`/`HEAD`/`OPTIONS`, and `401` `WWW-Authenticate` `scope` support; defaulted public tunnel compatibility to port 443.
