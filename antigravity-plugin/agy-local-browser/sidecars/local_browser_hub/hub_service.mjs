@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ const REPO_ROOT = resolve(PLUGIN_ROOT, '../..');
 
 export const SIDECAR_VERSION = '1.2.0';
 export const SUPPORTED_CHANNELS = ['auto', 'chrome', 'edge', 'brave', 'chromium'];
+export const SUPPORTED_PROFILE_MODES = ['research', 'managed', 'attach'];
 export const SUPPORTED_SECURITY_MODES = ['standard', 'research-strict', 'custom'];
 export const SUPPORTED_WRITE_POLICIES = ['read-only', 'confirm-cross-origin', 'allow-allowlisted', 'unrestricted'];
 export const SUPPORTED_TUNNELS = ['cloudflared', 'cloudflared-named', 'tailscale'];
@@ -232,14 +233,84 @@ export function resolveCliInvocation(env = process.env) {
   return { command: npxBin, prefixArgs: ['-y', 'local-browser-mcp'], source: 'npx:local-browser-mcp' };
 }
 
+export function validateCdpUrl(raw) {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    throw new Error(`Invalid CDP URL: ${val}`);
+  }
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) {
+    throw new Error(`CDP URL must use http://, https://, ws://, or wss:// (got ${parsed.protocol})`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 export function readPreferencesSafe(home = homedir()) {
-  const prefPath = join(home, '.local-browser-mcp', 'preferences.json');
+  const configPath = join(home, '.local-browser-mcp', 'config.json');
+  const legacyPath = join(home, '.local-browser-mcp', 'preferences.json');
+  const prefPath = existsSync(configPath) ? configPath : legacyPath;
   if (!existsSync(prefPath)) return null;
   try {
-    return JSON.parse(readFileSync(prefPath, 'utf8'));
+    const parsed = JSON.parse(readFileSync(prefPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return {
+      ...parsed,
+      preferredChannel: SUPPORTED_CHANNELS.includes(parsed.preferredChannel) ? parsed.preferredChannel : 'auto',
+      profileMode: SUPPORTED_PROFILE_MODES.includes(parsed.profileMode) ? parsed.profileMode : 'research',
+      preferredProfile: typeof parsed.preferredProfile === 'string' ? parsed.preferredProfile.trim() : '',
+      cdpUrl: typeof parsed.cdpUrl === 'string' ? parsed.cdpUrl.trim() : '',
+    };
   } catch {
     return null;
   }
+}
+
+export function writePreferencesSafe(patch = {}, home = homedir()) {
+  const dir = join(home, '.local-browser-mcp');
+  const configPath = join(dir, 'config.json');
+  let existing = {};
+  if (existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+  const next = { ...existing };
+  if (patch.preferredChannel !== undefined) {
+    const ch = String(patch.preferredChannel || 'auto').toLowerCase();
+    if (!SUPPORTED_CHANNELS.includes(ch)) {
+      throw new Error(`Unsupported browser channel: ${ch}`);
+    }
+    next.preferredChannel = ch;
+  }
+  if (patch.profileMode !== undefined) {
+    const pm = String(patch.profileMode || 'research').toLowerCase();
+    if (!SUPPORTED_PROFILE_MODES.includes(pm)) {
+      throw new Error(`Unsupported profileMode: ${pm}`);
+    }
+    next.profileMode = pm;
+  }
+  if (patch.preferredProfile !== undefined) {
+    const prof = String(patch.preferredProfile || '').trim();
+    if (prof) next.preferredProfile = prof;
+    else delete next.preferredProfile;
+  }
+  if (patch.cdpUrl !== undefined) {
+    const cdpUrl = validateCdpUrl(patch.cdpUrl);
+    if (cdpUrl) next.cdpUrl = cdpUrl;
+    else delete next.cdpUrl;
+  }
+  next.updatedAt = new Date().toISOString();
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(configPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  return readPreferencesSafe(home);
 }
 
 export function readGatewayPidSafe(home = homedir()) {
@@ -304,6 +375,7 @@ export function detectLocalTools(spawnSyncImpl = spawnSync) {
     { name: 'agy', role: 'agent', label: 'Antigravity CLI' },
     { name: 'gemini', role: 'agent', label: 'Gemini CLI' },
     { name: 'opencode', role: 'agent', label: 'OpenCode CLI' },
+    { name: 'doubao', role: 'agent', label: 'Doubao CLI' },
     { name: 'cli-hub', role: 'cli', label: 'CLI-Hub Registry' },
     { name: 'douyin-open-cli', role: 'cli', label: 'Douyin Open CLI' },
     { name: 'omni-desktop', role: 'cli', label: 'Omni Desktop CLI' },
@@ -323,8 +395,10 @@ export function detectLocalTools(spawnSyncImpl = spawnSync) {
         shell: false,
       });
       if (res.status === 0 && res.stdout?.trim()) {
-        const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-        const realPath = lines.find(l => !isWindowsAppStub(l));
+        const lines = res.stdout.trim().split(/\r?\n/).map(l => l.trim()).filter(l => l && !isWindowsAppStub(l));
+        const realPath = process.platform === 'win32'
+          ? (lines.find(l => /\.(exe|com)$/i.test(l)) || lines.find(l => /\.(cmd|bat)$/i.test(l)) || lines[0])
+          : lines[0];
         if (realPath) {
           return { ...item, available: true, path: realPath };
         }
@@ -492,7 +566,7 @@ export function createHubService({
     running: false,
     provider: null,
     port: 8768,
-    httpsPort: 8443,
+    httpsPort: 443,
     publicUrl: null,
     startedAt: null,
     logs: '',
@@ -655,12 +729,37 @@ export function createHubService({
     },
 
     async browserStatus(data = {}) {
-      const port = validatePort(data.port, 9222, 1);
+      const prefs = readPreferencesSafe(home);
+      const activePorts = discoverDevToolsActivePorts(home, env);
+      const port = validatePort(data.port, activePorts[0]?.port || 9222, 1);
       const cdp = await probeCdp(port, fetchJsonImpl);
       return {
         ...cdp,
-        activePorts: discoverDevToolsActivePorts(home, env),
-        preferences: readPreferencesSafe(home),
+        activePorts,
+        supportedChannels: SUPPORTED_CHANNELS,
+        supportedProfileModes: SUPPORTED_PROFILE_MODES,
+        preferences: prefs,
+      };
+    },
+
+    async updateBrowserPreferences(data = {}) {
+      const patch = {};
+      if (data.channel !== undefined || data.preferredChannel !== undefined) {
+        patch.preferredChannel = data.preferredChannel ?? data.channel;
+      }
+      if (data.profileMode !== undefined) {
+        patch.profileMode = data.profileMode;
+      }
+      if (data.preferredProfile !== undefined || data.profile !== undefined) {
+        patch.preferredProfile = data.preferredProfile ?? data.profile;
+      }
+      if (data.cdpUrl !== undefined) {
+        patch.cdpUrl = data.cdpUrl;
+      }
+      const preferences = writePreferencesSafe(patch, home);
+      return {
+        ok: true,
+        preferences,
       };
     },
 
@@ -760,7 +859,7 @@ export function createHubService({
           persistentBg: Boolean(detectedTs),
           provider: effectiveProvider,
           port: effectiveTunnelRunning ? port : tunnelMeta.port,
-          httpsPort: detectedTs?.httpsPort ?? tunnelMeta.httpsPort ?? 8443,
+          httpsPort: detectedTs?.httpsPort ?? tunnelMeta.httpsPort ?? 443,
           publicUrl: effectivePublicUrl,
           agentMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/agent/mcp` : null,
           browserMcpUrl: effectivePublicUrl ? `${effectivePublicUrl}/browser/mcp` : null,
@@ -887,7 +986,7 @@ export function createHubService({
           tunnelProc = null;
         }
         const existing = detectExistingTailscaleFunnelInfo(port, spawnSyncImpl);
-        const httpsPort = validatePort(data.httpsPort ?? existing?.httpsPort, 8443, 443);
+        const httpsPort = validatePort(data.httpsPort ?? existing?.httpsPort, 443, 443);
         const res = spawnSyncImpl(
           'tailscale',
           ['funnel', '--bg', `--https=${httpsPort}`, `http://127.0.0.1:${port}`],

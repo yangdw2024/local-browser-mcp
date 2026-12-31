@@ -700,7 +700,7 @@ export class LocalBrowserManager {
           const conn = await CdpBrowserConnection.connect(
             resolved.wsUrl,
             resolved.source,
-            Math.min(this.config.connectTimeoutMs, 5000),
+            this.config.connectTimeoutMs,
             () => {
               if (this.browserConn === conn) {
                 this.browserConn = null;

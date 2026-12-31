@@ -340,7 +340,10 @@ export function detectLocalCliTools(): DetectedCliTool[] {
           .split(/\r?\n/)
           .map((l) => l.trim())
           .filter(Boolean);
-        const realPath = lines.find((l) => !isWindowsAppStub(l));
+        const realPath =
+          process.platform === "win32"
+            ? selectPreferredWindowsBinary(lines)?.path
+            : lines.find((l) => !isWindowsAppStub(l));
         if (realPath) {
           return { name, available: true, path: realPath };
         }
@@ -389,6 +392,38 @@ export function escapeWindowsCmdShimArg(arg: string): string {
   return `"${escaped}"`;
 }
 
+export function selectPreferredWindowsBinary(
+  candidates: string[],
+  existsSyncFn: (p: string) => boolean = fs.existsSync
+): { path: string; isCmdShim: boolean } | null {
+  const usable = candidates.map((l) => l.trim()).filter((l) => l && !isWindowsAppStub(l));
+  if (usable.length === 0) return null;
+
+  const exe = usable.find((l) => /\.(exe|com)$/i.test(l));
+  if (exe) return { path: exe, isCmdShim: false };
+
+  const cmd = usable.find((l) => /\.(cmd|bat)$/i.test(l));
+  if (cmd) return { path: cmd, isCmdShim: true };
+
+  // Fallback for extensionless npm POSIX shims (e.g. AppData\Roaming\npm\doubao)
+  for (const raw of usable) {
+    if (!/\.[A-Za-z0-9]+$/.test(path.basename(raw))) {
+      for (const ext of [".exe", ".com"]) {
+        if (existsSyncFn(raw + ext)) return { path: raw + ext, isCmdShim: false };
+      }
+      for (const ext of [".cmd", ".bat"]) {
+        if (existsSyncFn(raw + ext)) return { path: raw + ext, isCmdShim: true };
+      }
+    }
+  }
+
+  const first = usable[0];
+  return {
+    path: first,
+    isCmdShim: /\.(cmd|bat)$/i.test(first),
+  };
+}
+
 function resolveWindowsBinary(bin: string): { path: string; isCmdShim: boolean } | null {
   try {
     const res = spawnSync("where", [bin], {
@@ -402,12 +437,7 @@ function resolveWindowsBinary(bin: string): { path: string; isCmdShim: boolean }
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    const realPath = lines.find((l) => !isWindowsAppStub(l));
-    if (!realPath) return null;
-    return {
-      path: realPath,
-      isCmdShim: /\.(cmd|bat)$/i.test(realPath),
-    };
+    return selectPreferredWindowsBinary(lines);
   } catch {
     return null;
   }

@@ -9,6 +9,7 @@ import {
   cleanGeminiChrome,
   buildAgentCommandSpec,
   escapeWindowsCmdArg,
+  selectPreferredWindowsBinary,
   installAutostart,
   isSensitiveFilename,
   LocalAgentBridgeManager,
@@ -236,6 +237,48 @@ test("buildAgentCommandSpec pipes codex/claude/dsh prompts via stdin, configures
   assert.equal(
     escapeWindowsCmdArg('Create a tool with >=6 tests & %TEMP% "ok"\nline2'),
     '"Create a tool with >=6 tests & %%TEMP%% \\"ok\\" line2"'
+  );
+
+  // Windows npm shim resolution: never pick extensionless POSIX shim over .cmd / .exe
+  assert.deepEqual(
+    selectPreferredWindowsBinary([
+      "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao",
+      "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.cmd",
+    ]),
+    {
+      path: "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.cmd",
+      isCmdShim: true,
+    }
+  );
+  assert.deepEqual(
+    selectPreferredWindowsBinary([
+      "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.cmd",
+      "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.exe",
+    ]),
+    {
+      path: "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.exe",
+      isCmdShim: false,
+    }
+  );
+  assert.deepEqual(
+    selectPreferredWindowsBinary(
+      ["C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao"],
+      (p) => p === "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.cmd"
+    ),
+    {
+      path: "C:\\Users\\demo\\AppData\\Roaming\\npm\\doubao.cmd",
+      isCmdShim: true,
+    }
+  );
+  assert.deepEqual(
+    selectPreferredWindowsBinary([
+      "C:\\Users\\demo\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe",
+      "C:\\Python312\\python.exe",
+    ]),
+    {
+      path: "C:\\Python312\\python.exe",
+      isCmdShim: false,
+    }
   );
 });
 

@@ -8,6 +8,10 @@ import {
   computePkceS256,
   createDefaultConfig,
   isRedirectUriAllowed,
+  isCimdClientId,
+  isPrivateOrReservedIp,
+  validateCimdUrl,
+  fetchAndValidateCimdDocument,
   DEFAULT_ALLOWED_REDIRECT_PREFIXES,
   resolveAllowedRedirectPrefixes,
   startHttpServer,
@@ -94,8 +98,27 @@ test("stateless Streamable HTTP + OAuth 2.1 (DCR + PKCE S256) + Tool Annotations
 
     const prMetaRes = await fetch(`${handle.url}/.well-known/oauth-protected-resource`);
     assert.equal(prMetaRes.status, 200);
+    assert.equal(prMetaRes.headers.get("access-control-allow-origin"), "*");
     const prMeta = (await prMetaRes.json()) as { authorization_servers: string[] };
     assert.deepEqual(prMeta.authorization_servers, [handle.url]);
+
+    const prHeadRes = await fetch(`${handle.url}/.well-known/oauth-protected-resource/agent/mcp`, {
+      method: "HEAD",
+    });
+    assert.equal(prHeadRes.status, 200);
+    assert.equal(prHeadRes.headers.get("access-control-allow-origin"), "*");
+
+    const asHeadRes = await fetch(`${handle.url}/.well-known/oauth-authorization-server`, {
+      method: "HEAD",
+    });
+    assert.equal(asHeadRes.status, 200);
+    assert.equal(asHeadRes.headers.get("access-control-allow-origin"), "*");
+
+    const asOptionsRes = await fetch(`${handle.url}/.well-known/oauth-authorization-server`, {
+      method: "OPTIONS",
+    });
+    assert.equal(asOptionsRes.status, 204);
+    assert.equal(asOptionsRes.headers.get("access-control-allow-origin"), "*");
 
     // 2. Unauthenticated POST /mcp returns 401 with WWW-Authenticate
     const unauthRes = await fetch(handle.mcpUrl, {
@@ -722,6 +745,148 @@ test("OAuth 2.1 v0.13.0: idempotent refresh grace window, brute-force lockout, l
     assert.ok(auditJson.events.length >= 3);
   } finally {
     await gw.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CIMD metadata advertisement, 401 scope challenge, SSRF checks, and DCR compatibility", async () => {
+  // 1. Unit checks for CIMD URL & SSRF validators
+  assert.equal(isCimdClientId("https://chatgpt.com/oauth/client.json"), true);
+  assert.equal(isCimdClientId("http://chatgpt.com/oauth/client.json"), false);
+  assert.equal(isCimdClientId("https://chatgpt.com/"), false);
+  assert.equal(isCimdClientId("https://user:pass@chatgpt.com/client.json"), false);
+  assert.equal(isCimdClientId("https://chatgpt.com/client.json#frag"), false);
+  assert.equal(isCimdClientId("lbm_not_a_url"), false);
+
+  assert.equal(isPrivateOrReservedIp("127.0.0.1"), true);
+  assert.equal(isPrivateOrReservedIp("10.0.0.5"), true);
+  assert.equal(isPrivateOrReservedIp("172.16.0.1"), true);
+  assert.equal(isPrivateOrReservedIp("192.168.1.1"), true);
+  assert.equal(isPrivateOrReservedIp("169.254.169.254"), true);
+  assert.equal(isPrivateOrReservedIp("100.64.0.1"), true);
+  assert.equal(isPrivateOrReservedIp("::1"), true);
+  assert.equal(isPrivateOrReservedIp("::ffff:127.0.0.1"), true);
+  assert.equal(isPrivateOrReservedIp("fe80::1"), true);
+  assert.equal(isPrivateOrReservedIp("93.184.216.34"), false);
+
+  assert.throws(() => validateCimdUrl("https://localhost/client.json"));
+  assert.throws(() => validateCimdUrl("https://127.0.0.1/client.json"));
+  assert.throws(() => validateCimdUrl("https://169.254.169.254/latest/meta-data"));
+
+  // 2. DNS SSRF rejection
+  await assert.rejects(
+    () =>
+      fetchAndValidateCimdDocument("https://evil.example.com/client.json", {
+        lookupFn: async () => [{ address: "10.0.0.1" }],
+        fetchFn: async () => {
+          throw new Error("fetch must not be called on private IP");
+        },
+      }),
+    /private\/reserved/i
+  );
+
+  // 3. client_id mismatch rejection
+  await assert.rejects(
+    () =>
+      fetchAndValidateCimdDocument("https://chatgpt.com/oauth/client.json", {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              client_id: "https://other.example.com/client.json",
+              redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          ),
+      }),
+    /exactly match/i
+  );
+
+  // 4. Size cap rejection
+  await assert.rejects(
+    () =>
+      fetchAndValidateCimdDocument("https://chatgpt.com/oauth/client.json", {
+        maxBytes: 32,
+        fetchFn: async () =>
+          new Response("x".repeat(64), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      }),
+    /maximum allowed size/i
+  );
+
+  // 5. Valid CIMD document with private_key_jwt
+  const cimdClient = await fetchAndValidateCimdDocument("https://chatgpt.com/oauth/client.json", {
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          client_id: "https://chatgpt.com/oauth/client.json",
+          client_name: "ChatGPT CIMD",
+          redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+          token_endpoint_auth_method: "private_key_jwt",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      ),
+  });
+  assert.equal(cimdClient.clientId, "https://chatgpt.com/oauth/client.json");
+  assert.equal(cimdClient.clientName, "ChatGPT CIMD");
+  assert.equal(cimdClient.tokenEndpointAuthMethod, "private_key_jwt");
+  assert.equal(cimdClient.isCimd, true);
+
+  // 6. Live server metadata, 401 WWW-Authenticate scope, and DCR 201 compatibility
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lbm-cimd-"));
+  const handle = await startHttpServer(
+    createDefaultConfig({
+      host: "127.0.0.1",
+      port: 0,
+      stateless: true,
+      remoteHttp: true,
+      httpAuth: {
+        mode: "oauth",
+        oauthPasscode: "cimd-test-pass-1234",
+        oauthStatePath: path.join(tmpDir, "oauth-state.json"),
+        allowedRedirectPrefixes: resolveAllowedRedirectPrefixes({ clients: ["chatgpt"] }),
+      },
+    })
+  );
+
+  try {
+    for (const metaPath of [
+      "/.well-known/oauth-authorization-server",
+      "/.well-known/openid-configuration",
+    ]) {
+      const res = await fetch(`${handle.url}${metaPath}`);
+      assert.equal(res.status, 200);
+      const meta = (await res.json()) as Record<string, unknown>;
+      assert.equal(meta.client_id_metadata_document_supported, true);
+      assert.ok(
+        Array.isArray(meta.token_endpoint_auth_methods_supported) &&
+          meta.token_endpoint_auth_methods_supported.includes("private_key_jwt")
+      );
+    }
+
+    const unauthRes = await fetch(`${handle.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    assert.equal(unauthRes.status, 401);
+    const wwwAuth = unauthRes.headers.get("www-authenticate") ?? "";
+    assert.match(wwwAuth, /scope="mcp:read mcp:write"/);
+
+    // DCR still works (201 Created)
+    const regRes = await fetch(`${handle.url}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "ChatGPT",
+        redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+  } finally {
+    await handle.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

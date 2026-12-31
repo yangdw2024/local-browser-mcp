@@ -92,6 +92,7 @@ export async function startServer({
 
   registerPostOnly('/api/health', () => activeService.health());
   registerPostOnly('/api/browser/status', data => activeService.browserStatus(data));
+  registerPostOnly('/api/browser/preferences', data => activeService.updateBrowserPreferences(data));
   registerPostOnly('/api/browser/launch', data => activeService.launchBrowser(data));
   registerPostOnly('/api/security/update', data => activeService.updateSecurity(data));
   registerPostOnly('/api/gateway/status', data => activeService.gatewayStatus(data));

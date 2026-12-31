@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import fs from "node:fs";
 import type http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { HttpAuthConfig } from "./types.js";
@@ -64,14 +66,183 @@ export function resolveAllowedRedirectPrefixes(opts: {
   return [...prefixes];
 }
 
-interface RegisteredClient {
+export interface RegisteredClient {
   clientId: string;
   clientSecret?: string;
   clientName: string;
   redirectUris: string[];
-  tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
+  tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic" | "private_key_jwt";
   createdAt: number;
   lastUsedAt?: number;
+  isCimd?: boolean;
+}
+
+const CIMD_CACHE_TTL_MS = 15 * 60 * 1000;
+const CIMD_CACHE_MAX_ENTRIES = 200;
+const CIMD_DEFAULT_TIMEOUT_MS = 4000;
+const CIMD_DEFAULT_MAX_BYTES = 64 * 1024;
+
+export function isCimdClientId(clientId: string): boolean {
+  if (!clientId || !clientId.startsWith("https://")) return false;
+  try {
+    const parsed = new URL(clientId);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    if (!parsed.pathname || parsed.pathname === "/") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  if (!normalized) return true;
+
+  // Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+  if (normalized.startsWith("::ffff:")) {
+    const mapped = normalized.slice(7);
+    if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+  }
+
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 168) return true; // RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+
+  if (net.isIPv6(normalized)) {
+    if (normalized === "::" || normalized === "::1") return true;
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // ULA
+    if (normalized.startsWith("fe8") || normalized.startsWith("fe9") || normalized.startsWith("fea") || normalized.startsWith("feb")) {
+      return true; // link-local fe80::/10
+    }
+    if (normalized.startsWith("ff")) return true; // multicast
+    return false;
+  }
+
+  return true;
+}
+
+export function validateCimdUrl(rawUrl: string): URL {
+  if (!isCimdClientId(rawUrl)) {
+    throw new Error("CIMD client_id must be an https:// URL with a non-root path and no userinfo or fragment.");
+  }
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+    throw new Error(`CIMD client_id hostname "${host}" is not permitted.`);
+  }
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (net.isIP(unbracketed) && isPrivateOrReservedIp(unbracketed)) {
+    throw new Error(`CIMD client_id IP "${unbracketed}" is private or reserved.`);
+  }
+  return parsed;
+}
+
+export async function fetchAndValidateCimdDocument(
+  clientIdUrl: string,
+  options: {
+    fetchFn?: typeof fetch;
+    lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
+    timeoutMs?: number;
+    maxBytes?: number;
+  } = {}
+): Promise<RegisteredClient> {
+  const parsed = validateCimdUrl(clientIdUrl);
+  const unbracketed =
+    parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1)
+      : parsed.hostname;
+
+  // SSRF protection: resolve DNS and reject any private/reserved address.
+  // Skip live DNS only when a caller injects a mock fetchFn without a lookupFn (offline unit tests).
+  const shouldLookup = !net.isIP(unbracketed) && (!options.fetchFn || Boolean(options.lookupFn));
+  if (shouldLookup) {
+    const addresses = options.lookupFn
+      ? await options.lookupFn(parsed.hostname)
+      : await dns.lookup(parsed.hostname, { all: true, verbatim: true });
+    if (!addresses || addresses.length === 0) {
+      throw new Error(`CIMD host "${parsed.hostname}" did not resolve to any IP address.`);
+    }
+    for (const addr of addresses) {
+      if (isPrivateOrReservedIp(addr.address)) {
+        throw new Error(`CIMD host "${parsed.hostname}" resolved to private/reserved IP "${addr.address}".`);
+      }
+    }
+  }
+
+  const timeoutMs = options.timeoutMs ?? CIMD_DEFAULT_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? CIMD_DEFAULT_MAX_BYTES;
+  const fetchFn = options.fetchFn ?? fetch;
+
+  const response = await fetchFn(parsed.toString(), {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (!response.ok) {
+    throw new Error(`CIMD fetch failed with HTTP ${response.status}.`);
+  }
+
+  const contentLength = Number(response.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error(`CIMD document exceeds maximum allowed size (${maxBytes} bytes).`);
+  }
+
+  const rawText = await response.text();
+  if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+    throw new Error(`CIMD document exceeds maximum allowed size (${maxBytes} bytes).`);
+  }
+
+  let doc: Record<string, unknown>;
+  try {
+    doc = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    throw new Error("CIMD document is not valid JSON.");
+  }
+
+  if (doc.client_id !== clientIdUrl) {
+    throw new Error("CIMD document client_id must exactly match the client_id URL.");
+  }
+
+  const redirectUris = Array.isArray(doc.redirect_uris)
+    ? doc.redirect_uris.filter((u): u is string => typeof u === "string" && u.trim().length > 0)
+    : [];
+  if (redirectUris.length === 0) {
+    throw new Error("CIMD document must declare at least one redirect_uri.");
+  }
+
+  const authMethodRaw = doc.token_endpoint_auth_method;
+  const tokenEndpointAuthMethod: RegisteredClient["tokenEndpointAuthMethod"] =
+    authMethodRaw === "client_secret_post" ||
+    authMethodRaw === "client_secret_basic" ||
+    authMethodRaw === "private_key_jwt"
+      ? authMethodRaw
+      : "none";
+
+  const clientName =
+    typeof doc.client_name === "string" && doc.client_name.trim()
+      ? doc.client_name.trim().slice(0, 120)
+      : parsed.hostname;
+
+  return {
+    clientId: clientIdUrl,
+    clientName,
+    redirectUris,
+    tokenEndpointAuthMethod,
+    createdAt: Math.floor(Date.now() / 1000),
+    isCimd: true,
+  };
 }
 
 interface PendingAuthForm {
@@ -382,6 +553,7 @@ export class HttpAuthController {
   public readonly lockoutWindowSec: number;
   private readonly allowedRedirectPrefixes: string[];
   private readonly clients = new Map<string, RegisteredClient>();
+  private readonly cimdCache = new Map<string, { client: RegisteredClient; expiresAt: number }>();
   private readonly pendingForms = new Map<string, PendingAuthForm>();
   private readonly authCodes = new Map<string, AuthorizationCodeRecord>();
   private readonly accessTokens = new Map<string, TokenRecord>();
@@ -514,7 +686,7 @@ export class HttpAuthController {
     }
     const challenge =
       this.mode === "oauth"
-        ? `Bearer realm="local-browser-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource${resourcePath}"`
+        ? `Bearer realm="local-browser-mcp", resource_metadata="${issuer}/.well-known/oauth-protected-resource${resourcePath}", scope="mcp:read mcp:write"`
         : `Bearer realm="local-browser-mcp"`;
     sendJson(
       res,
@@ -538,50 +710,96 @@ export class HttpAuthController {
     }
 
     const p = url.pathname;
+    const method = req.method ?? "GET";
+    const metadataCorsHeaders: Record<string, string> = {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, HEAD, OPTIONS",
+      "access-control-allow-headers": "Content-Type, Authorization, Accept, MCP-Protocol-Version",
+      "access-control-max-age": "600",
+    };
 
     // RFC 9728: OAuth Protected Resource Metadata
     if (
-      req.method === "GET" &&
+      (method === "GET" || method === "HEAD" || method === "OPTIONS") &&
       (p === "/.well-known/oauth-protected-resource" ||
         p.startsWith("/.well-known/oauth-protected-resource/"))
     ) {
+      if (method === "OPTIONS") {
+        res.writeHead(204, metadataCorsHeaders);
+        res.end();
+        return true;
+      }
+      if (method === "HEAD") {
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...metadataCorsHeaders,
+        });
+        res.end();
+        return true;
+      }
       const issuer = this.resolveIssuer(req);
       const resourcePath =
         p === "/.well-known/oauth-protected-resource"
           ? "/mcp"
           : p.slice("/.well-known/oauth-protected-resource".length);
-      sendJson(res, 200, {
-        resource: `${issuer}${resourcePath}`,
-        authorization_servers: [issuer],
-        bearer_methods_supported: ["header"],
-        scopes_supported: ["mcp:read", "mcp:write"],
-      });
+      sendJson(
+        res,
+        200,
+        {
+          resource: `${issuer}${resourcePath}`,
+          authorization_servers: [issuer],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["mcp:read", "mcp:write"],
+        },
+        metadataCorsHeaders
+      );
       return true;
     }
 
     // RFC 8414: OAuth 2.0 Authorization Server Metadata (root, path-inserted, and OpenID discovery aliases)
     if (
-      req.method === "GET" &&
+      (method === "GET" || method === "HEAD" || method === "OPTIONS") &&
       (p === "/.well-known/oauth-authorization-server" ||
         p.startsWith("/.well-known/oauth-authorization-server/") ||
         p === "/.well-known/openid-configuration" ||
         p.startsWith("/.well-known/openid-configuration/"))
     ) {
+      if (method === "OPTIONS") {
+        res.writeHead(204, metadataCorsHeaders);
+        res.end();
+        return true;
+      }
+      if (method === "HEAD") {
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          ...metadataCorsHeaders,
+        });
+        res.end();
+        return true;
+      }
       const issuer = this.resolveIssuer(req);
-      sendJson(res, 200, {
-        issuer,
-        authorization_endpoint: `${issuer}/oauth/authorize`,
-        token_endpoint: `${issuer}/oauth/token`,
-        registration_endpoint: `${issuer}/oauth/register`,
-        revocation_endpoint: `${issuer}/oauth/revoke`,
-        response_types_supported: ["code"],
-        response_modes_supported: ["query"],
-        grant_types_supported: ["authorization_code", "refresh_token"],
-        code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
-        scopes_supported: ["mcp:read", "mcp:write"],
-        authorization_response_iss_parameter_supported: true,
-      });
+      sendJson(
+        res,
+        200,
+        {
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          registration_endpoint: `${issuer}/oauth/register`,
+          revocation_endpoint: `${issuer}/oauth/revoke`,
+          response_types_supported: ["code"],
+          response_modes_supported: ["query"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic", "private_key_jwt"],
+          scopes_supported: ["mcp:read", "mcp:write"],
+          authorization_response_iss_parameter_supported: true,
+          client_id_metadata_document_supported: true,
+        },
+        metadataCorsHeaders
+      );
       return true;
     }
 
@@ -593,7 +811,7 @@ export class HttpAuthController {
 
     // OAuth 2.1 Authorization Endpoint
     if (p === "/oauth/authorize" && req.method === "GET") {
-      this.handleAuthorizeGet(res, url);
+      await this.handleAuthorizeGet(res, url);
       return true;
     }
     if (p === "/oauth/authorize" && req.method === "POST") {
@@ -691,7 +909,32 @@ export class HttpAuthController {
     return client.redirectUris.some((entry) => entry === redirectUri || redirectUri.startsWith(entry));
   }
 
-  private handleAuthorizeGet(res: http.ServerResponse, url: URL): void {
+  private async resolveOrFetchClient(clientId: string): Promise<RegisteredClient | null> {
+    const registered = this.clients.get(clientId);
+    if (registered) return registered;
+    if (!isCimdClientId(clientId)) return null;
+
+    const now = Date.now();
+    const cached = this.cimdCache.get(clientId);
+    if (cached && cached.expiresAt > now) {
+      return cached.client;
+    }
+    this.cimdCache.delete(clientId);
+
+    try {
+      const client = await fetchAndValidateCimdDocument(clientId);
+      if (this.cimdCache.size >= CIMD_CACHE_MAX_ENTRIES) {
+        const oldestKey = this.cimdCache.keys().next().value;
+        if (oldestKey !== undefined) this.cimdCache.delete(oldestKey);
+      }
+      this.cimdCache.set(clientId, { client, expiresAt: now + CIMD_CACHE_TTL_MS });
+      return client;
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleAuthorizeGet(res: http.ServerResponse, url: URL): Promise<void> {
     const responseType = url.searchParams.get("response_type");
     const clientId = url.searchParams.get("client_id") ?? "";
     const redirectUri = url.searchParams.get("redirect_uri") ?? "";
@@ -700,7 +943,7 @@ export class HttpAuthController {
     const codeChallenge = url.searchParams.get("code_challenge") ?? "";
     const codeChallengeMethod = url.searchParams.get("code_challenge_method") ?? "";
 
-    const client = this.clients.get(clientId);
+    const client = await this.resolveOrFetchClient(clientId);
     if (!client) {
       sendJson(res, 400, { error: "invalid_client", error_description: "Unknown client_id." });
       return;
@@ -931,7 +1174,7 @@ export class HttpAuthController {
     const clientSecret = basic?.clientSecret ?? body.client_secret;
     const grantType = body.grant_type ?? "";
 
-    const client = this.clients.get(clientId);
+    const client = await this.resolveOrFetchClient(clientId);
     if (!client) {
       sendJson(res, 401, { error: "invalid_client", error_description: "Unknown client_id." });
       return;

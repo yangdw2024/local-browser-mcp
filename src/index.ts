@@ -41,6 +41,10 @@ export {
   computePkceS256,
   isRedirectUriAllowed,
   isLoopbackAddress,
+  isCimdClientId,
+  isPrivateOrReservedIp,
+  validateCimdUrl,
+  fetchAndValidateCimdDocument,
   getDefaultOAuthStatePath,
   getDefaultOAuthSecretPath,
   loadPersistedPasscode,
@@ -119,6 +123,7 @@ export {
   buildAgentCommandSpec,
   escapeWindowsCmdArg,
   escapeWindowsCmdShimArg,
+  selectPreferredWindowsBinary,
 } from "./agent-bridge.js";
 export { askGeminiWeb, cleanGeminiChrome } from "./recipes/gemini.js";
 export { connectGeminiDevMode, resolveChromeDevToolsWsUrl } from "./recipes/gemini-devmode.js";

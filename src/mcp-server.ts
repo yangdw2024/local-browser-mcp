@@ -879,7 +879,7 @@ export function createDefaultConfig(overrides: Partial<ServerConfig> = {}): Serv
     browserPath: overrides.browserPath ?? process.env.LOCAL_BROWSER_PATH,
     userDataDir: overrides.userDataDir ?? process.env.LOCAL_BROWSER_USER_DATA_DIR,
     profileDirectory: overrides.profileDirectory ?? process.env.LOCAL_BROWSER_PROFILE_DIR,
-    connectTimeoutMs: overrides.connectTimeoutMs ?? 15000,
+    connectTimeoutMs: overrides.connectTimeoutMs ?? 30000,
     preferencesPath: overrides.preferencesPath,
     security: overrides.security,
     stateless: overrides.stateless ?? process.env.LOCAL_BROWSER_STATELESS === "1",

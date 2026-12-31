@@ -653,14 +653,20 @@ export function createSidecarHtml() {
           <input id="cdpPort" type="number" min="1" max="65535" value="9222">
         </div>
         <div class="field">
-          <label data-i18n="channel">浏览器通道</label>
-          <select id="cdpChannel">
-            <option value="auto">auto</option>
-            <option value="chrome">chrome</option>
-            <option value="edge">edge</option>
-            <option value="brave">brave</option>
-            <option value="chromium">chromium</option>
-          </select>
+          <label data-i18n="channel">默认浏览器通道</label>
+          <select id="cdpChannel"></select>
+        </div>
+        <div class="field">
+          <label data-i18n="profileMode">Profile 模式</label>
+          <select id="cdpProfileMode"></select>
+        </div>
+        <div class="field">
+          <label data-i18n="profileDir">Profile 目录 (可选)</label>
+          <input id="cdpProfile" placeholder="Default / Profile 1">
+        </div>
+        <div class="field full">
+          <label data-i18n="customCdpUrl">自定义 CDP URL / WS 地址 (留空按通道自动发现)</label>
+          <input id="cdpEndpointUrl" placeholder="ws://127.0.0.1:PORT/devtools/browser/...">
         </div>
         <div class="field full">
           <label data-i18n="startUrl">初始网址 (可选)</label>
@@ -668,10 +674,12 @@ export function createSidecarHtml() {
         </div>
       </div>
       <div class="row" style="margin-top:8px;">
+        <button id="saveBrowserPrefsBtn" class="primary" type="button" data-i18n="saveBrowserPrefs">保存默认浏览器</button>
         <button id="probeCdpBtn" type="button" data-i18n="probeCdp">探测标签页</button>
-        <button id="launchBrowserBtn" class="primary" type="button" data-i18n="launchResearch">启动隔离科研浏览器</button>
+        <button id="launchBrowserBtn" type="button" data-i18n="launchResearch">启动隔离科研浏览器</button>
       </div>
-      <div id="cdpSummary" class="muted" style="margin-top:6px;"></div>
+      <div id="cdpPrefsSummary" class="muted" style="margin-top:6px;"></div>
+      <div id="cdpSummary" class="muted" style="margin-top:4px;"></div>
       <div id="cdpTabs" style="margin-top:6px;"></div>
     </div>
 
@@ -776,7 +784,12 @@ export function createSidecarHtml() {
       hide: '隐藏',
       rotate: '轮换口令',
       browserTitle: '本机真实 Chrome / Edge / Brave (CDP)',
-      channel: '浏览器通道',
+      channel: '默认浏览器通道',
+      profileMode: 'Profile 模式',
+      profileDir: 'Profile 目录 (可选)',
+      customCdpUrl: '自定义 CDP URL / WS 地址 (留空按通道自动发现)',
+      saveBrowserPrefs: '保存默认浏览器',
+      useAsDefault: '设为默认',
       startUrl: '初始网址 (可选)',
       probeCdp: '探测标签页',
       launchResearch: '启动隔离科研浏览器',
@@ -1592,13 +1605,48 @@ export function createSidecarHtml() {
     }
   }
 
+  function syncSelectOptions(sel, values, selected) {
+    if (!sel || !Array.isArray(values) || values.length === 0) return;
+    const prev = sel.value;
+    const key = values.join('|');
+    if (sel.dataset.optsKey !== key) {
+      sel.innerHTML = '';
+      for (const v of values) {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.textContent = v;
+        sel.appendChild(opt);
+      }
+      sel.dataset.optsKey = key;
+    }
+    const target = selected && values.includes(selected) ? selected : (values.includes(prev) ? prev : values[0]);
+    if (target) sel.value = target;
+  }
+
   function renderBrowserState(cdp) {
     const b = $('cdpBadge');
     const sum = $('cdpSummary');
+    const prefsSum = $('cdpPrefsSummary');
     const wrap = $('cdpTabs');
     wrap.innerHTML = '';
-    if (cdp.preferences && cdp.preferences.securityPolicy) {
-      const sp = cdp.preferences.securityPolicy;
+    const prefs = cdp.preferences || {};
+    syncSelectOptions($('cdpChannel'), cdp.supportedChannels || [], prefs.preferredChannel);
+    syncSelectOptions($('cdpProfileMode'), cdp.supportedProfileModes || [], prefs.profileMode);
+    if (document.activeElement !== $('cdpProfile')) {
+      $('cdpProfile').value = prefs.preferredProfile || '';
+    }
+    if (document.activeElement !== $('cdpEndpointUrl')) {
+      $('cdpEndpointUrl').value = prefs.cdpUrl || '';
+    }
+    if (prefsSum) {
+      const ch = prefs.preferredChannel || 'auto';
+      const pm = prefs.profileMode || 'research';
+      const pf = prefs.preferredProfile ? (' · profile=' + prefs.preferredProfile) : '';
+      const ep = prefs.cdpUrl ? (' · cdpUrl=' + prefs.cdpUrl) : '';
+      prefsSum.textContent = (lang === 'zh' ? '已保存默认配置：' : 'Saved defaults: ') + ch + ' · ' + pm + pf + ep;
+    }
+    const sp = prefs.security || prefs.securityPolicy;
+    if (sp) {
       if (sp.mode) {
         $('secMode').value = sp.mode;
         $('secBadge').textContent = sp.mode;
@@ -1609,7 +1657,7 @@ export function createSidecarHtml() {
       b.textContent = 'OFFLINE :' + cdp.port;
       b.className = 'pill warn';
       sum.textContent = lang === 'zh'
-        ? ('127.0.0.1:' + cdp.port + ' 未检测到 HTTP CDP 浏览器，可点击“启动隔离科研浏览器”一键拉起。')
+        ? ('127.0.0.1:' + cdp.port + ' 未检测到 HTTP CDP 浏览器，可点下方 Live 实例“设为默认”或“启动隔离科研浏览器”。')
         : ('No HTTP CDP browser detected on 127.0.0.1:' + cdp.port);
     } else {
       b.textContent = 'ONLINE :' + cdp.port;
@@ -1621,7 +1669,41 @@ export function createSidecarHtml() {
     }
     if (Array.isArray(cdp.activePorts) && cdp.activePorts.length > 0) {
       for (const ap of cdp.activePorts) {
-        wrap.appendChild(makeKvRow('Live ' + ap.channel.toUpperCase() + ' DevToolsActivePort', ap.wsUrl, 'WS :' + ap.port));
+        const isDefault = prefs.cdpUrl === ap.wsUrl || (!prefs.cdpUrl && prefs.preferredChannel === ap.channel);
+        const row = makeKvRow(
+          'Live ' + ap.channel.toUpperCase() + ' DevToolsActivePort',
+          ap.wsUrl,
+          isDefault ? (lang === 'zh' ? '默认 · WS :' + ap.port : 'DEFAULT · WS :' + ap.port) : ('WS :' + ap.port)
+        );
+        const right = row.querySelector('.row');
+        if (right) {
+          const useBtn = document.createElement('button');
+          useBtn.type = 'button';
+          useBtn.className = isDefault ? 'sm' : 'sm primary';
+          useBtn.textContent = isDefault
+            ? (lang === 'zh' ? '已设为默认' : 'Default')
+            : (I18N[lang].useAsDefault || 'Use as Default');
+          useBtn.disabled = isDefault;
+          useBtn.addEventListener('click', async () => {
+            try {
+              $('cdpChannel').value = ap.channel;
+              $('cdpProfileMode').value = 'attach';
+              $('cdpEndpointUrl').value = ap.wsUrl;
+              $('cdpPort').value = String(ap.port);
+              const res = await api('/api/browser/preferences', {
+                channel: ap.channel,
+                profileMode: 'attach',
+                cdpUrl: ap.wsUrl,
+              });
+              showToast(lang === 'zh' ? ('已将 ' + ap.channel.toUpperCase() + ' (:' + ap.port + ') 设为默认') : ('Set ' + ap.channel.toUpperCase() + ' as default'), 'ok');
+              renderBrowserState({ ...cdp, preferences: res.preferences });
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          });
+          right.insertBefore(useBtn, right.firstChild);
+        }
+        wrap.appendChild(row);
       }
     }
   }
@@ -1632,6 +1714,7 @@ export function createSidecarHtml() {
     for (const t of tools) {
       const chip = document.createElement('div');
       chip.className = 'tool-chip';
+      if (t.path) chip.title = t.path;
       const left = document.createElement('div');
       left.className = 'kv-main';
       const title = document.createElement('div');
@@ -1892,6 +1975,22 @@ export function createSidecarHtml() {
       showToast(err.message, 'err');
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  $('saveBrowserPrefsBtn').addEventListener('click', async () => {
+    try {
+      await api('/api/browser/preferences', {
+        channel: $('cdpChannel').value,
+        profileMode: $('cdpProfileMode').value,
+        preferredProfile: $('cdpProfile').value.trim(),
+        cdpUrl: $('cdpEndpointUrl').value.trim(),
+      });
+      showToast(lang === 'zh' ? '默认浏览器配置已保存到 config.json' : 'Browser defaults saved to config.json', 'ok');
+      const cdp = await api('/api/browser/status', { port: Number.parseInt($('cdpPort').value || '9222', 10) });
+      renderBrowserState(cdp);
+    } catch (err) {
+      showToast(err.message, 'err');
     }
   });
 
