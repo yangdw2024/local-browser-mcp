@@ -2,6 +2,11 @@
 
 All notable changes to **local-browser-mcp** are documented in this file.
 
+## [1.2.1] - 2026-12-31
+
+- **ChatGPT Web OAuth/CIMD and gateway compatibility**: Added CIMD, CORS `GET`/`HEAD`/`OPTIONS`, and `401` `WWW-Authenticate` `scope` support; defaulted public tunnel compatibility to port 443.
+- **Sidecar compatibility UX**: Added a 30-second CDP timeout, Windows `.cmd` priority, platform compatibility self-check with AI cards, a sanitized OAuth handshake timeline, and a ChatGPT icon with updated documentation.
+
 ## [v1.2.0]
 
 - **Per-call browser override (`local_browser_action`)**: Added optional `channel` (`auto` | `chrome` | `edge` | `brave` | `chromium`), `cdp_url`, `profile_mode` (`research` | `managed` | `attach`), and `profile` parameters in `src/agent-bridge.ts` with isolated scoped `LocalBrowserManager` caching so single calls target Edge/Chrome/Brave without mutating `config.json`.

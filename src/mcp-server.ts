@@ -4,7 +4,7 @@ import { LocalBrowserManager } from "./cdp-client.js";
 import { askGeminiWeb } from "./recipes/gemini.js";
 import type { HttpAuthConfig, HttpAuthMode, ServerConfig } from "./types.js";
 
-export const PACKAGE_VERSION = "1.2.0";
+export const PACKAGE_VERSION = "1.2.1";
 
 const httpUrlSchema = z
   .string()
@@ -848,6 +848,13 @@ export function resolveHttpAuthConfig(overrides?: Partial<HttpAuthConfig>): Http
     oauthPasscode: overrides?.oauthPasscode ?? process.env.LOCAL_BROWSER_AUTH_PASSCODE,
     oauthClientId: overrides?.oauthClientId ?? process.env.LOCAL_BROWSER_OAUTH_CLIENT_ID,
     oauthClientSecret: overrides?.oauthClientSecret ?? process.env.LOCAL_BROWSER_OAUTH_CLIENT_SECRET,
+    oauthStatePath: overrides?.oauthStatePath,
+    oauthSecretPath: overrides?.oauthSecretPath,
+    accessTokenTtlSec: overrides?.accessTokenTtlSec,
+    refreshTokenTtlSec: overrides?.refreshTokenTtlSec,
+    refreshGraceSec: overrides?.refreshGraceSec,
+    maxConsentFailures: overrides?.maxConsentFailures,
+    lockoutWindowSec: overrides?.lockoutWindowSec,
     allowedRedirectPrefixes: overrides?.allowedRedirectPrefixes,
     cfAccessAud: overrides?.cfAccessAud ?? process.env.LOCAL_BROWSER_CF_ACCESS_AUD,
     cfTeamDomain: overrides?.cfTeamDomain ?? process.env.LOCAL_BROWSER_CF_TEAM_DOMAIN,
