@@ -197,7 +197,7 @@ export function isSensitiveFilename(filePath: string): boolean {
 }
 
 function isWindowsAppStub(exePath: string): boolean {
-  return process.platform === "win32" && /\\microsoft\\windowsapps\\/i.test(exePath);
+  return /[\\/]microsoft[\\/]windowsapps[\\/]/i.test(exePath);
 }
 
 function killTaskTree(child: ChildProcess | undefined): void {
