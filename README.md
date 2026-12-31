@@ -161,6 +161,12 @@ local-browser-mcp gateway connector claude  --route /agent/mcp
 
 Both print (or `--json` emit) a step-by-step guide with the exact MCP URL, auth mode, OAuth callback notes and settings deep link, working with the existing `/oauth/authorize` local passcode consent page.
 
+### Verified ChatGPT Web setup (v1.2.1)
+
+Use a publicly reachable **HTTPS standard port 443** endpoint with OAuth 2.1. In ChatGPT Web, add the exact MCP URL `https://<host>/agent/mcp`; the gateway advertises **CIMD** and **DCR** so the client can discover metadata and register dynamically. The default short description is **“Cloud AI Reverse-Control Gateway for a local browser and agent MCP.”** The plugin icon is [`assets/chatgpt-plugin-icon.png`](./antigravity-plugin/agy-local-browser/assets/chatgpt-plugin-icon.png).
+
+For browser automation, reuse one CDP session for DOM work and use `omni-desktop` for native or popup windows. This avoids repeatedly triggering Chrome remote-debugging permission prompts.
+
 ---
 
 ## Architecture & Ecosystem Boundary

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { buildPlatformCards, checkPlatformCompatibility, normalizePublicUrl, readSanitizedAuditTimeline } from './compatibility.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -712,7 +713,18 @@ export function createHubService({
     };
   };
 
-  return {
+  const resolvePublicUrl = async (data = {}) => {
+    const requested = typeof data.publicUrl === 'string' ? data.publicUrl.trim() : '';
+    if (requested) return normalizePublicUrl(requested);
+    if (tunnelMeta.publicUrl) return normalizePublicUrl(tunnelMeta.publicUrl);
+    const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
+    const status = await (async () => {
+      try { return await service.gatewayStatus({ port }); } catch { return null; }
+    })();
+    return normalizePublicUrl(status?.tunnel?.publicUrl || status?.publicUrl || '');
+  };
+
+  const service = {
     health() {
       const prefs = readPreferencesSafe(home);
       return {
@@ -1233,6 +1245,36 @@ export function createHubService({
       return { ok: true, available: true, events: res.events || [] };
     },
 
+    async checkCompatibility(data = {}) {
+      const publicUrl = await resolvePublicUrl(data);
+      if (!publicUrl) {
+        return {
+          publicUrl: '',
+          checkedAt: new Date().toISOString(),
+          overallStatus: 'fail',
+          checks: [{ id: 'public-url', label: 'Public URL', status: 'fail', detail: 'No configured public HTTPS URL is available.' }],
+          cards: [],
+        };
+      }
+      const result = await checkPlatformCompatibility({ publicUrl, fetchFn: fetchImpl, timeoutMs: data.timeoutMs });
+      return { ...result, cards: buildPlatformCards(publicUrl) };
+    },
+
+    async oauthObservability(data = {}) {
+      const publicUrl = await resolvePublicUrl(data);
+      let isStandardHttpsPort = false;
+      try {
+        const parsed = new URL(publicUrl);
+        isStandardHttpsPort = parsed.protocol === 'https:' && (!parsed.port || parsed.port === '443');
+      } catch {}
+      return {
+        publicUrl,
+        isStandardHttpsPort,
+        recentEvents: readSanitizedAuditTimeline(join(home, '.local-browser-mcp', 'audit.jsonl'), 10),
+        passcodeHint: '请在本地网关终端或 Sidecar 启动日志中查看 Local Passcode（API 不会返回明文密码）',
+      };
+    },
+
     async switchWorkspace(data = {}) {
       const port = validatePort(data.port ?? gwMeta.port, 8768, 1024);
       const id = String(data.id || '').trim();
@@ -1465,4 +1507,5 @@ export function createHubService({
       }
     },
   };
+  return service;
 }

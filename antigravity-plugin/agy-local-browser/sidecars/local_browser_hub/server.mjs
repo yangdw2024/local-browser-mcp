@@ -107,6 +107,8 @@ export async function startServer({
   registerPostOnly('/api/gateway/rotate-passcode', data => activeService.rotatePasscode(data));
   registerPostOnly('/api/gateway/kill-switch', data => activeService.triggerKillSwitch(data));
   registerPostOnly('/api/gateway/audit', data => activeService.recentAudit(data));
+  registerPostOnly('/api/compatibility/check', data => activeService.checkCompatibility(data));
+  registerPostOnly('/api/observability/oauth', data => activeService.oauthObservability(data));
   registerPostOnly('/api/gateway/workspace/switch', data => activeService.switchWorkspace(data));
   registerPostOnly('/api/gateway/workspace/upsert', data => activeService.upsertWorkspace(data));
   registerPostOnly('/api/gateway/workspace/remove', data => activeService.removeWorkspace(data));

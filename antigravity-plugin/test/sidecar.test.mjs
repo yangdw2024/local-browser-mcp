@@ -22,6 +22,12 @@ import {
 } from '../agy-local-browser/sidecars/local_browser_hub/hub_service.mjs';
 import { startServer } from '../agy-local-browser/sidecars/local_browser_hub/server.mjs';
 import { createSidecarHtml } from '../agy-local-browser/sidecars/local_browser_hub/ui.mjs';
+import {
+  buildPlatformCards,
+  checkPlatformCompatibility,
+  normalizePublicUrl,
+  sanitizeAuditEvents,
+} from '../agy-local-browser/sidecars/local_browser_hub/compatibility.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -174,6 +180,67 @@ test('CDP probe, public OAuth self-check, and CLI tool matrix work cleanly', asy
   assert.equal(clipInput, 'https://demo.ts.net:8443/agent/mcp');
   assert.throws(() => copyToSystemClipboard(''));
   assert.ok(Array.isArray(discoverDevToolsActivePorts()));
+});
+
+test('platform compatibility passes on 443 and detects non-standard port, issuer, CORS, and scope failures', async () => {
+  const makeFetch = ({ issuer = 'https://demo.example', cors = '*', scope = true } = {}) => async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const headers = {
+      get(name) {
+        if (name.toLowerCase() === 'www-authenticate') return scope ? 'Bearer resource_metadata="https://demo.example/.well-known/oauth-protected-resource/agent/mcp", scope="mcp"' : 'Bearer resource_metadata="https://demo.example/.well-known/oauth-protected-resource/agent/mcp"';
+        if (name.toLowerCase() === 'access-control-allow-origin') return cors;
+        return '';
+      },
+    };
+    if (url.endsWith('/agent/mcp') && method === 'POST') return { status: 401, headers };
+    if (url.endsWith('/oauth-authorization-server') && method === 'GET') return {
+      status: 200,
+      headers,
+      json: async () => ({ issuer, client_id_metadata_document_supported: true, registration_endpoint: `${issuer}/oauth/register` }),
+    };
+    return { status: 204, headers };
+  };
+
+  const pass = await checkPlatformCompatibility({ publicUrl: ' https://demo.example:443/ ', fetchFn: makeFetch() });
+  assert.equal(normalizePublicUrl('https://demo.example:443/'), 'https://demo.example');
+  assert.equal(pass.overallStatus, 'pass');
+  assert.equal(pass.checks.find(check => check.id === 'https-port').status, 'pass');
+
+  const nonStandard = await checkPlatformCompatibility({ publicUrl: 'https://demo.example:8443', fetchFn: makeFetch({ issuer: 'https://demo.example:8443' }) });
+  assert.equal(nonStandard.checks.find(check => check.id === 'https-port').status, 'warn');
+
+  const issuerMismatch = await checkPlatformCompatibility({ publicUrl: 'https://demo.example', fetchFn: makeFetch({ issuer: 'https://other.example' }) });
+  assert.equal(issuerMismatch.checks.find(check => check.id === 'issuer-match').status, 'fail');
+
+  const missingCors = await checkPlatformCompatibility({ publicUrl: 'https://demo.example', fetchFn: makeFetch({ cors: '' }) });
+  assert.equal(missingCors.checks.find(check => check.id === 'metadata-cors').status, 'warn');
+
+  const missingScope = await checkPlatformCompatibility({ publicUrl: 'https://demo.example', fetchFn: makeFetch({ scope: false }) });
+  assert.equal(missingScope.checks.find(check => check.id === 'mcp-challenge').status, 'warn');
+});
+
+test('platform cards use exact clean MCP URLs', () => {
+  const cards = buildPlatformCards(' https://demo.example:8443/ ');
+  assert.equal(cards.length, 4);
+  for (const card of cards) {
+    assert.equal(card.url, 'https://demo.example/agent/mcp');
+    assert.doesNotMatch(card.url, /:443|:8443/);
+  }
+});
+
+test('audit sanitization keeps only safe recent OAuth/discovery/MCP fields', () => {
+  const raw = [
+    JSON.stringify({ ts: '2026-12-31T00:00:00.000Z', route: '/oauth/authorize?code=secret-code', method: 'GET', status: 302, durationMs: 4, outcome: 'ok', token: 'token-secret', passcode: 'pass-secret', headers: { authorization: 'Bearer secret' }, secretField: 'drop-me' }),
+    JSON.stringify({ ts: '2026-12-31T00:00:01.000Z', route: '/not-relevant?token=drop', method: 'GET', status: 200, durationMs: 1, token: 'drop' }),
+    JSON.stringify({ timestamp: '2026-12-31T00:00:02.000Z', url: 'https://demo.example/agent/mcp?authorization=drop', method: 'post', status: 401, durationMs: 9, ok: false, cookies: 'drop', authorization: 'drop' }),
+  ];
+  const events = sanitizeAuditEvents(raw, 10);
+  assert.equal(events.length, 2);
+  assert.deepEqual(Object.keys(events[0]), ['ts', 'route', 'method', 'status', 'durationMs', 'outcome']);
+  assert.equal(events[0].route, '/oauth/authorize');
+  assert.equal(events[1].route, '/agent/mcp');
+  assert.equal(events[1].outcome, 'fail');
+  assert.doesNotMatch(JSON.stringify(events), /secret|token|passcode|authorization|cookie|drop-me/i);
 });
 
 test('sidecar inline UI script compiles cleanly and uses isolated --lbm-* CSS variables', () => {

@@ -638,6 +638,26 @@ export function createSidecarHtml() {
       </div>
       <div id="auditList" class="muted">展开后自动加载...</div>
     </details>
+
+    <div class="card" id="compatibilityCard">
+      <div class="card-head">
+        <span>平台兼容性自检</span>
+        <span id="compatibility443Badge" class="pill muted">443 端点未检查</span>
+      </div>
+      <div class="row" style="margin-bottom:6px;">
+        <button id="compatibilityCheckBtn" class="primary sm" type="button">运行兼容性检查</button>
+        <span id="compatibilitySummary" class="muted">检查 HTTPS、OAuth discovery、CIMD/DCR 和 issuer。</span>
+      </div>
+      <div id="compatibilityChecks" class="muted">尚未运行。</div>
+      <div class="card-head" style="margin-top:12px;"><span>AI 平台接入卡片</span></div>
+      <div id="platformCards" class="grid"></div>
+      <div class="card-head" style="margin-top:12px;">
+        <span>最近 OAuth 握手记录</span>
+        <button id="oauthObservabilityBtn" class="sm" type="button">刷新</button>
+      </div>
+      <div id="oauthTimeline" class="muted">尚未加载。</div>
+      <div id="passcodeHint" class="muted" style="margin-top:8px;"></div>
+    </div>
   </section>
 
   <!-- TAB 2: Real Local Browser CDP -->
@@ -1567,6 +1587,96 @@ export function createSidecarHtml() {
     }
   }
 
+  function renderCompatibilityChecks(result) {
+    const checksEl = $('compatibilityChecks');
+    const checks = Array.isArray(result.checks) ? result.checks : [];
+    $('compatibilitySummary').textContent = (result.overallStatus || 'fail').toUpperCase() + ' · ' + (result.publicUrl || '未配置公网 URL');
+    checksEl.innerHTML = '';
+    if (checks.length === 0) {
+      checksEl.textContent = '暂无检查结果。';
+    } else {
+      for (const check of checks) {
+        const row = document.createElement('div');
+        row.className = 'audit-line';
+        const left = document.createElement('span');
+        left.textContent = check.label + ' · ' + check.detail;
+        const pill = document.createElement('span');
+        pill.className = 'pill ' + (check.status === 'pass' ? 'ok' : (check.status === 'warn' ? 'warn' : 'err'));
+        pill.textContent = check.status.toUpperCase();
+        row.appendChild(left);
+        row.appendChild(pill);
+        checksEl.appendChild(row);
+      }
+    }
+    const httpsCheck = checks.find(check => check.id === 'https-port');
+    const badge = $('compatibility443Badge');
+    badge.textContent = httpsCheck?.status === 'pass' ? '443 端点健康' : (httpsCheck?.status === 'warn' ? '非标准端口' : '443 端点异常');
+    badge.className = 'pill ' + (httpsCheck?.status === 'pass' ? 'ok' : (httpsCheck?.status === 'warn' ? 'warn' : 'err'));
+    const cards = Array.isArray(result.cards) ? result.cards : [];
+    const cardsEl = $('platformCards');
+    cardsEl.innerHTML = '';
+    for (const card of cards) {
+      const wrap = document.createElement('div');
+      wrap.className = 'kv-row';
+      wrap.style.flexDirection = 'column';
+      wrap.style.alignItems = 'stretch';
+      const title = document.createElement('div');
+      title.className = 'kv-title';
+      title.textContent = card.platform;
+      const meta = document.createElement('div');
+      meta.className = 'kv-sub';
+      meta.textContent = card.authMode + ' · scopes: ' + card.scopes;
+      const url = document.createElement('div');
+      url.className = 'muted';
+      url.textContent = card.url;
+      const note = document.createElement('div');
+      note.className = 'muted';
+      note.textContent = card.note;
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'sm';
+      copy.textContent = '复制 URL';
+      copy.addEventListener('click', async () => {
+        try { await api('/api/clipboard/copy', { text: card.url }); showToast('已复制接入 URL', 'ok'); } catch (err) { showToast(err.message, 'err'); }
+      });
+      wrap.appendChild(title); wrap.appendChild(meta); wrap.appendChild(url); wrap.appendChild(note); wrap.appendChild(copy);
+      cardsEl.appendChild(wrap);
+    }
+  }
+
+  async function refreshCompatibility() {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    try {
+      renderCompatibilityChecks(await api('/api/compatibility/check', { port }));
+    } catch (err) {
+      $('compatibilitySummary').textContent = err.message;
+      $('compatibility443Badge').textContent = '检查失败';
+      $('compatibility443Badge').className = 'pill err';
+    }
+  }
+
+  async function refreshOauthObservability() {
+    const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
+    const timeline = $('oauthTimeline');
+    try {
+      const res = await api('/api/observability/oauth', { port });
+      const events = Array.isArray(res.recentEvents) ? res.recentEvents : [];
+      timeline.innerHTML = '';
+      if (events.length === 0) timeline.textContent = '暂无最近 OAuth / discovery / MCP 记录。';
+      for (const event of events) {
+        const row = document.createElement('div');
+        row.className = 'audit-line';
+        const time = event.ts ? new Date(event.ts).toLocaleString() : '-';
+        row.textContent = time + ' · ' + event.method + ' ' + event.route + ' · HTTP ' + (event.status ?? '-');
+        timeline.appendChild(row);
+      }
+      $('passcodeHint').textContent = res.passcodeHint || '';
+    } catch (err) {
+      timeline.textContent = err.message;
+      $('passcodeHint').textContent = '';
+    }
+  }
+
   async function refreshGatewayOnly() {
     if (gwTransition || tunnelTransition) return;
     try {
@@ -1801,6 +1911,8 @@ export function createSidecarHtml() {
   });
   $('refreshSessionsBtn').addEventListener('click', () => { void refreshSessions(); });
   $('refreshAuditBtn').addEventListener('click', () => { void refreshAudit(); });
+  $('compatibilityCheckBtn').addEventListener('click', () => { void refreshCompatibility(); });
+  $('oauthObservabilityBtn').addEventListener('click', () => { void refreshOauthObservability(); });
 
   $('revokeAllBtn').addEventListener('click', async () => {
     const port = Number.parseInt($('gwPort').value || '8768', 10) || 8768;
